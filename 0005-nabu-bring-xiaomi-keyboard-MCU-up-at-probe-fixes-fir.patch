@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Tue, 13 Oct 2026 00:26:17 +0530
+Subject: [PATCH] nabu: bring xiaomi keyboard MCU up at probe (fixes
+ first-suspend s2idle abort)
+
+The driver only powered the keyboard MCU on the first state change, which is normally the DRM screen-blank from the power button. The MCU then enumerated during s2idle entry and its wake IRQ (armed in xiaomi_keyboard_pm_suspend) fired immediately, aborting suspend. Apply the initial state from probe so the MCU is settled before the first suspend.
+---
+ drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c b/drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c
+index 39aa0ea5589f..79b41bec4c0c 100644
+--- a/drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c
++++ b/drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c
+@@ -557,6 +557,14 @@ static int xiaomi_keyboard_probe(struct platform_device *pdev)
+ 		goto err_lid_notif_unreg;
+ 	}
+ 
++	/*
++	 * Apply the initial power state now, so the keyboard MCU is up and
++	 * enumerated well before the first system suspend. Otherwise it powers
++	 * on during the screen-blank that precedes suspend and its freshly
++	 * armed wake IRQ fires, aborting s2idle.
++	 */
++	schedule_work(&mdata->state_work);
++
+ 	return ret;
+ 
+ err_lid_notif_unreg:

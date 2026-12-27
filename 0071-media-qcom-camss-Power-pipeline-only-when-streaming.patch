@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Richard Acayan <mailingradian@gmail.com>
+Date: Mon, 26 May 2025 23:28:39 +0000
+Subject: [PATCH] media: qcom: camss: Power pipeline only when streaming
+
+commit 164202f682030cf8702f11cb63ccbcf2a81b2e75 upstream.
+
+The libcamera plugin for Pipewire may keep an open file descriptor to
+the video device, even while streaming. This simplifies its operation,
+as it only needs to keep track of a number instead of a file path. When
+the video device is open but not streaming, the pipeline can be powered
+off. Move the pipeline power management to the prepare_streaming and
+unprepare_streaming functions.
+
+Signed-off-by: Richard Acayan <mailingradian@gmail.com>
+Reviewed-by: Bryan O'Donoghue <bryan.odonoghue@linaro.org>
+Tested-by: Bryan O'Donoghue <bryan.odonoghue@linaro.org>
+Reviewed-by: Vladimir Zapolskiy <vladimir.zapolskiy@linaro.org>
+Signed-off-by: Bryan O'Donoghue <bod@kernel.org>
+Signed-off-by: Hans Verkuil <hverkuil@xs4all.nl>
+[ Re-applied: the Xiaomi Pad 5 import brought in an older camss-video.c
+  and lost it. On the Pad 5, WirePlumber's libcamera monitor holds
+  /dev/video2 open for the whole session, and with the pipeline powered
+  at open that kept IFE0 and the Titan top GDSC on from 14 s after boot.
+  The upstream diff applies unchanged. ]
+(cherry picked from commit 9351e1737178d703ce2229049d35ca84a49a4317)
+---
+ .../media/platform/qcom/camss/camss-video.c   | 39 ++++++++++++-------
+ 1 file changed, 25 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+index de404c4f6627..c53e9a62f233 100644
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -275,6 +275,21 @@ static int video_stop_subdevices(struct camss_video *video,
+ 	return first_error;
+ }
+ 
++static int video_prepare_streaming(struct vb2_queue *q)
++{
++	struct camss_video *video = vb2_get_drv_priv(q);
++	struct video_device *vdev = &video->vdev;
++	int ret;
++
++	ret = v4l2_pipeline_pm_get(&vdev->entity);
++	if (ret < 0) {
++		dev_err(video->camss->dev, "Failed to power up pipeline: %d\n",
++			ret);
++	}
++
++	return ret;
++}
++
+ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+@@ -341,13 +356,23 @@ static void video_stop_streaming(struct vb2_queue *q)
+ 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
+ }
+ 
++static void video_unprepare_streaming(struct vb2_queue *q)
++{
++	struct camss_video *video = vb2_get_drv_priv(q);
++	struct video_device *vdev = &video->vdev;
++
++	v4l2_pipeline_pm_put(&vdev->entity);
++}
++
+ static const struct vb2_ops msm_video_vb2_q_ops = {
+ 	.queue_setup     = video_queue_setup,
+ 	.buf_init        = video_buf_init,
+ 	.buf_prepare     = video_buf_prepare,
+ 	.buf_queue       = video_buf_queue,
++	.prepare_streaming = video_prepare_streaming,
+ 	.start_streaming = video_start_streaming,
+ 	.stop_streaming  = video_stop_streaming,
++	.unprepare_streaming = video_unprepare_streaming,
+ };
+ 
+ /* -----------------------------------------------------------------------------
+@@ -632,20 +657,10 @@ static int video_open(struct file *file)
+ 
+ 	file->private_data = vfh;
+ 
+-	ret = v4l2_pipeline_pm_get(&vdev->entity);
+-	if (ret < 0) {
+-		dev_err(video->camss->dev, "Failed to power up pipeline: %d\n",
+-			ret);
+-		goto error_pm_use;
+-	}
+-
+ 	mutex_unlock(&video->lock);
+ 
+ 	return 0;
+ 
+-error_pm_use:
+-	v4l2_fh_release(file);
+-
+ error_alloc:
+ 	mutex_unlock(&video->lock);
+ 
+@@ -654,12 +669,8 @@ static int video_open(struct file *file)
+ 
+ static int video_release(struct file *file)
+ {
+-	struct video_device *vdev = video_devdata(file);
+-
+ 	vb2_fop_release(file);
+ 
+-	v4l2_pipeline_pm_put(&vdev->entity);
+-
+ 	file->private_data = NULL;
+ 
+ 	return 0;

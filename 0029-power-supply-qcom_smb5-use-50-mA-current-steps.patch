@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tvorogo <lesadumsev@gmail.com>
+Date: Wed, 21 Oct 2026 10:32:16 +0000
+Subject: [PATCH] power: supply: qcom_smb5: use 50 mA current steps
+
+The SMB5 input current limit and fast charge current registers on
+PM8150B use 50 mA steps, as in the vendor driver (qpnp-smb5: usb_icl,
+icl_stat and fcc with step_u = 50000). 25 mA steps are SMB2 (PMI8998).
+
+With the 25 mA factor every limit was programmed twice as high: the
+SDP limit became 1 A, the 1.95 A fast charge current 3.9 A, and a DCP
+was given up to 6 A of input current limit from the 3 A battery
+setting. ICL_STATUS was also reported at half its real value.
+
+On a Xiaomi Pad 5 the bootloader leaves USBIN_CURRENT_LIMIT_CFG at
+0x0a with an SDP attached (500 mA), and with 0x1e on a 5 V charger the
+battery takes up to 1.2 A at 3.6 V while the system runs, more than
+the 3.75 W that 25 mA steps would allow.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_bms/qcom_smb5.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_bms/qcom_smb5.c b/drivers/power/supply/qcom_bms/qcom_smb5.c
+index 2c68190aba66..7ce1b88e2bf9 100644
+--- a/drivers/power/supply/qcom_bms/qcom_smb5.c
++++ b/drivers/power/supply/qcom_bms/qcom_smb5.c
+@@ -133,8 +133,12 @@
+ #define DCP_CURRENT_UA 1500000
+ #define UNVERIFIED_CURRENT_UA 2000000
+ 
+-/* SMB5 (PM8150b/PM7250b) registers represent current in 1/40th amp increments */
+-#define CURRENT_SCALE_FACTOR 25000
++/*
++ * SMB5 (PM8150b/PM7250b) input and fast charge current limits use 50 mA
++ * steps (vendor qpnp-smb5: usb_icl and fcc step_u = 50000); the 25 mA
++ * steps are SMB2 (PMI8998).
++ */
++#define CURRENT_SCALE_FACTOR 50000
+ 
+ enum charger_status {
+ 	TRICKLE_CHARGE = 0,

@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar <kumar@local.build>
+Date: Tue, 24 Nov 2026 04:43:12 +0000
+Subject: [PATCH] media: iris: sync sm8150_data firmware_desc with upstream
+ revert
+
+---
+ drivers/media/platform/qcom/iris/iris_platform_vpu2.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_vpu2.c b/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
+index 83833e58711a..d342c1dd3e02 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
++++ b/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
+@@ -130,7 +130,7 @@ const struct iris_platform_data sc7280_data = {
+ };
+ 
+ const struct iris_platform_data sm8150_data = {
+-	.firmware_desc_gen1 = &iris_vpu20_p1_gen1_desc,
++	.firmware_desc = &iris_vpu20_p1_gen1_desc,
+ 	.vpu_ops = &iris_vpu5_ops,
+ 	.icc_tbl = iris_icc_info_vpu2,
+ 	.icc_tbl_size = ARRAY_SIZE(iris_icc_info_vpu2),

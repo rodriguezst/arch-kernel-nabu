@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LilFishyChan <xiaomeng200404@gmail.com>
+Date: Tue, 3 Nov 2026 16:42:39 +0800
+Subject: [PATCH] nabu: nt36523: close pen device on suspend, release on bad
+ pen data
+
+Align the touch driver's suspend path with the vendor driver:
+
+- nvt_ts_suspend(): disable the pen input device before the IC enters
+  deep sleep.  Without it the pen path could still be reporting while
+  the IC was going down, and the WDT recovery counter tripped on the
+  way out (firmware reflash during blanking failed, leaving touch dead
+  until the next resume).
+- Release the pen event on an unknown pen format id, matching the vendor
+  driver's no-pen branch.
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index a108827b8463..1e7a91c115de 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -908,6 +908,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 			// report Pen ID
+ 		} else {
+ 			NVT_ERR("Unknown pen format id!\n");
++			release_pen_event();
+ 		}
+ 	} else {
+ 		release_pen_event();
+@@ -1390,6 +1391,19 @@ static int32_t nvt_ts_suspend(struct device *dev)
+ 
+ 	bTouchIsAwake = 0;
+ 
++	/*
++	 * Close the pen input device before the IC goes to sleep, matching the
++	 * vendor driver.  Without this the pen path can still be reporting
++	 * while the IC is entering deep sleep, and the WDT recovery counter
++	 * then trips on the way down - a firmware reflash that lands during
++	 * blanking and fails, leaving the panel without a working touch IC
++	 * until the next resume.
++	 */
++	if (ts->pen_input_dev) {
++		NVT_LOG("if enable pen,will close it\n");
++		disable_pen_input_device(true);
++	}
++
+ 	if (ts->db_wakeup) {
+ 		/*---write command to enter "wakeup gesture mode"---*/
+ 		/*DoubleClick wakeup CMD was sent by display to meet timing*/

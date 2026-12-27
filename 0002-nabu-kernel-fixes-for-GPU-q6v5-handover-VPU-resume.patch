@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 11 Oct 2026 19:51:20 +0530
+Subject: [PATCH] nabu: kernel fixes for GPU, q6v5 handover, VPU resume
+
+drm/msm/adreno: restore GBIF config for a640/a680 (upstream regression)
+remoteproc: qcom_q6v5: make handover IRQ one-shot
+media: iris: skip VPU restart while re-suspending
+Also builds 7.2-test in CI (linux-nabu-72).
+---
+ drivers/gpu/drm/msm/adreno/a6xx_catalog.c | 13 +++++++++++++
+ drivers/remoteproc/qcom_q6v5.c            |  1 +
+ 2 files changed, 14 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+index 90a0c7ffb3c8..9ecc2d2fe13f 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+@@ -982,6 +982,17 @@ static const struct adreno_info a6xx_gpus[] = {
+ 		.zapfw = "a640_zap.mdt",
+ 		.a6xx = &(const struct a6xx_info) {
+ 			.hwcg = a640_hwcg,
++			/*
++			 * ADRENO_6XX_GEN2 (a640/a680) is a GBIF part: program the
++			 * CX GBIF sideband regs before the GMU wakes up. Commit
++			 * 60a4e18e0e8a ("Do CX GBIF config before GMU start")
++			 * moved these writes out of hw_init() and into the
++			 * per-GPU catalog (.gbif_cx) list, but accidentally
++			 * omitted the GEN2 parts, dropping the
++			 * GBIF_QSB_SIDE0..3 writes that hw_init() used to
++			 * perform via adreno_is_a640_family().
++			 */
++			.gbif_cx = a640_gbif,
+ 			.protect = &a630_protect,
+ 			.gmu_cgc_mode = 0x00020202,
+ 			.prim_fifo_threshold = 0x00180000,
+@@ -1105,6 +1116,8 @@ static const struct adreno_info a6xx_gpus[] = {
+ 		.zapfw = "a640_zap.mdt",
+ 		.a6xx = &(const struct a6xx_info) {
+ 			.hwcg = a640_hwcg,
++			/* a680 is ADRENO_6XX_GEN2; same GBIF omission as a640 */
++			.gbif_cx = a640_gbif,
+ 			.protect = &a630_protect,
+ 			.gmu_cgc_mode = 0x00020202,
+ 			.prim_fifo_threshold = 0x00200200,
+diff --git a/drivers/remoteproc/qcom_q6v5.c b/drivers/remoteproc/qcom_q6v5.c
+index fe148b4b3775..1bfed7ebe1f0 100644
+--- a/drivers/remoteproc/qcom_q6v5.c
++++ b/drivers/remoteproc/qcom_q6v5.c
+@@ -339,6 +339,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
+ 	if (ret)
+ 		return ret;
+ 
++
+ 	q6v5->stop_irq = platform_get_irq_byname(pdev, "stop-ack");
+ 	if (q6v5->stop_irq < 0)
+ 		return q6v5->stop_irq;

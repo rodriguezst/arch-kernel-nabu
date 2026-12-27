@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Mon, 12 Oct 2026 15:41:02 +0530
+Subject: [PATCH] nabu: wire pm8150b vbus reg to typec connector (fixes USB-C
+ host)
+
+---
+ arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+index bec3dfe13703..858e7f52a59a 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+@@ -878,6 +878,8 @@ connector {
+ 		data-role = "dual";
+ 		self-powered;
+ 
++		vbus-supply = <&pm8150b_vbus>;
++
+ 		source-pdos = <PDO_FIXED(5000, 3000,
+ 					 PDO_FIXED_DUAL_ROLE |
+ 					 PDO_FIXED_USB_COMM |
+@@ -919,6 +921,8 @@ pm8150b_sbu_mux_in: endpoint {
+ };
+ 
+ &pm8150b_vbus {
++	regulator-min-microamp = <500000>;
++	regulator-max-microamp = <3000000>;
+ 	status = "okay";
+ };
+ 

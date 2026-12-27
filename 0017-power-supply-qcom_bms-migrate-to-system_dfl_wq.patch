@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 18:27:39 +0530
+Subject: [PATCH] power: supply: qcom_bms: migrate to system_dfl_wq
+
+---
+ drivers/power/supply/qcom_bms/ds28e16.c   |  4 ++--
+ drivers/power/supply/qcom_bms/qcom_smb5.c | 13 ++++++-------
+ 2 files changed, 8 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_bms/ds28e16.c b/drivers/power/supply/qcom_bms/ds28e16.c
+index 3961c5324429..492865b001b9 100644
+--- a/drivers/power/supply/qcom_bms/ds28e16.c
++++ b/drivers/power/supply/qcom_bms/ds28e16.c
+@@ -419,7 +419,7 @@ static void ds28e16_auth_work(struct work_struct *work)
+ 		delay_ms = DS28E16_FAILURE_RETRY_MS;
+ 	}
+ 
+-	mod_delayed_work(system_wq, &ds->auth_work, msecs_to_jiffies(delay_ms));
++	mod_delayed_work(system_dfl_wq, &ds->auth_work, msecs_to_jiffies(delay_ms));
+ }
+ 
+ static void ds28e16_free_hmac(void *data)
+@@ -511,7 +511,7 @@ static int ds28e16_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, ret,
+ 				     "failed to register authenticator\n");
+ 
+-	mod_delayed_work(system_wq, &ds->auth_work,
++	mod_delayed_work(system_dfl_wq, &ds->auth_work,
+ 			 msecs_to_jiffies(DS28E16_INITIAL_DELAY_MS));
+ 	return 0;
+ }
+diff --git a/drivers/power/supply/qcom_bms/qcom_smb5.c b/drivers/power/supply/qcom_bms/qcom_smb5.c
+index bc7630eb52be..2c68190aba66 100644
+--- a/drivers/power/supply/qcom_bms/qcom_smb5.c
++++ b/drivers/power/supply/qcom_bms/qcom_smb5.c
+@@ -387,7 +387,7 @@ static int smb_set_usbin_suspend(void *priv, bool suspend)
+ 				  USBIN_SUSPEND_BIT,
+ 				  suspend ? USBIN_SUSPEND_BIT : 0);
+ 	if (!ret && !suspend)
+-		mod_delayed_work(system_wq, &chip->status_change_work,
++		mod_delayed_work(system_dfl_wq, &chip->status_change_work,
+ 				 msecs_to_jiffies(100));
+ 
+ 	return ret;
+@@ -437,7 +437,7 @@ static void smb_status_change_work(struct work_struct *work)
+ 			dev_err(chip->dev, "failed to rerun APSD: %d\n", rc);
+ 			return;
+ 		}
+-		mod_delayed_work(system_wq, &chip->status_change_work,
++		mod_delayed_work(system_dfl_wq, &chip->status_change_work,
+ 				 msecs_to_jiffies(1000));
+ 		dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
+ 		return;
+@@ -536,7 +536,7 @@ static int smb_set_authenticated(void *priv, bool authenticated)
+ 	struct smb_chip *chip = priv;
+ 
+ 	WRITE_ONCE(chip->authenticated, authenticated);
+-	mod_delayed_work(system_wq, &chip->status_change_work, 0);
++	mod_delayed_work(system_dfl_wq, &chip->status_change_work, 0);
+ 
+ 	return 0;
+ }
+@@ -571,9 +571,8 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
+ 	struct smb_chip *chip = data;
+ 
+ 	qcom_bms_notify_changed(chip->dev);
+-
+-	schedule_delayed_work(&chip->status_change_work,
+-			      msecs_to_jiffies(1500));
++	mod_delayed_work(system_dfl_wq, &chip->status_change_work,
++			 msecs_to_jiffies(1500));
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -806,7 +805,7 @@ static int smb_probe(struct platform_device *pdev)
+ 				     "Failed to register with qcom_bms\n");
+ 
+ 	/* Initialise charger state */
+-	mod_delayed_work(system_wq, &chip->status_change_work, 0);
++	mod_delayed_work(system_dfl_wq, &chip->status_change_work, 0);
+ 
+ 	return 0;
+ }

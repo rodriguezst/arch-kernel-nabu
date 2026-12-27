@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 08:07:10 +0530
+Subject: [PATCH] media: iris: gen1: add 10-bit P010 and TP10 formats
+
+Handle 8-bit and 10-bit Gen1 output formats from firmware bit-depth changes.
+
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ .../qcom/iris/iris_hfi_gen1_command.c         | 25 +++++++++++++----
+ .../qcom/iris/iris_hfi_gen1_defines.h         |  5 ++++
+ .../qcom/iris/iris_hfi_gen1_response.c        | 28 ++++++++++++++++---
+ 3 files changed, 49 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+index 3c9aee8a5aba..d0a3e51a3802 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+@@ -1004,21 +1004,36 @@ static int iris_hfi_gen1_set_raw_format(struct iris_inst *inst, u32 plane)
+ 		pixelformat = inst->fmt_dst->fmt.pix_mp.pixelformat;
+ 		if (iris_split_mode_enabled(inst)) {
+ 			fmt.buffer_type = HFI_BUFFER_OUTPUT;
+-			fmt.format = HFI_COLOR_FORMAT_NV12_UBWC;
++			if (pixelformat == V4L2_PIX_FMT_P010 || pixelformat == V4L2_PIX_FMT_QC10C)
++				fmt.format = HFI_COLOR_FORMAT_YUV420_TP10_UBWC;
++			else
++				fmt.format = HFI_COLOR_FORMAT_NV12_UBWC;
+ 
+ 			ret = hfi_gen1_set_property(inst, ptype, &fmt, sizeof(fmt));
+ 			if (ret)
+ 				return ret;
+ 
+ 			fmt.buffer_type = HFI_BUFFER_OUTPUT2;
+-			fmt.format = pixelformat == V4L2_PIX_FMT_NV12 ?
+-				HFI_COLOR_FORMAT_NV12 : HFI_COLOR_FORMAT_NV12_UBWC;
++			if (pixelformat == V4L2_PIX_FMT_P010)
++				fmt.format = HFI_COLOR_FORMAT_P010;
++			else if (pixelformat == V4L2_PIX_FMT_NV12)
++				fmt.format = HFI_COLOR_FORMAT_NV12;
++			else if (pixelformat == V4L2_PIX_FMT_QC10C)
++				fmt.format = HFI_COLOR_FORMAT_YUV420_TP10_UBWC;
++			else
++				fmt.format = HFI_COLOR_FORMAT_NV12_UBWC;
+ 
+ 			ret = hfi_gen1_set_property(inst, ptype, &fmt, sizeof(fmt));
+ 		} else {
+ 			fmt.buffer_type = HFI_BUFFER_OUTPUT;
+-			fmt.format = pixelformat == V4L2_PIX_FMT_NV12 ?
+-				HFI_COLOR_FORMAT_NV12 : HFI_COLOR_FORMAT_NV12_UBWC;
++			if (pixelformat == V4L2_PIX_FMT_P010)
++				fmt.format = HFI_COLOR_FORMAT_P010;
++			else if (pixelformat == V4L2_PIX_FMT_NV12)
++				fmt.format = HFI_COLOR_FORMAT_NV12;
++			else if (pixelformat == V4L2_PIX_FMT_QC10C)
++				fmt.format = HFI_COLOR_FORMAT_YUV420_TP10_UBWC;
++			else
++				fmt.format = HFI_COLOR_FORMAT_NV12_UBWC;
+ 
+ 			ret = hfi_gen1_set_property(inst, ptype, &fmt, sizeof(fmt));
+ 		}
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h b/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
+index 007c6e026cf0..b7a78e71cf80 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
+@@ -111,7 +111,12 @@
+ #define HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE		0x100300a
+ #define HFI_CORE_ID_1					1
+ #define HFI_COLOR_FORMAT_NV12				0x02
++#define HFI_COLOR_FORMAT_P010				0x4003
+ #define HFI_COLOR_FORMAT_NV12_UBWC			0x8002
++#define HFI_COLOR_FORMAT_YUV420_TP10_UBWC		0xc002
++
++#define HFI_BITDEPTH_8					0x00000
++#define HFI_BITDEPTH_10					0x20002
+ 
+ #define HFI_MSG_SYS_INIT				0x20001
+ #define HFI_MSG_SYS_SESSION_INIT			0x20006
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
+index c24b3d8f1cc2..e5c58b33a2ed 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
+@@ -107,9 +107,28 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
+ 	pixmp_ip->width = event.width;
+ 	pixmp_ip->height = event.height;
+ 
+-	pixmp_op->width = ALIGN(event.width, 128);
+-	pixmp_op->height = ALIGN(event.height, 32);
+-	pixmp_op->plane_fmt[0].bytesperline = ALIGN(event.width, 128);
++	if (event.bit_depth == HFI_BITDEPTH_8 &&
++	    pixmp_op->pixelformat != V4L2_PIX_FMT_NV12 &&
++	    pixmp_op->pixelformat != V4L2_PIX_FMT_QC08C)
++		pixmp_op->pixelformat = V4L2_PIX_FMT_NV12;
++	else if (event.bit_depth == HFI_BITDEPTH_10 &&
++		 pixmp_op->pixelformat != V4L2_PIX_FMT_P010 &&
++		 pixmp_op->pixelformat != V4L2_PIX_FMT_QC10C)
++		pixmp_op->pixelformat = V4L2_PIX_FMT_P010;
++
++	switch (pixmp_op->pixelformat) {
++	case V4L2_PIX_FMT_P010:
++		pixmp_op->width = ALIGN(event.width, 128);
++		pixmp_op->height = ALIGN(event.height, 32);
++		pixmp_op->plane_fmt[0].bytesperline = ALIGN(event.width * 2, 256);
++		break;
++	case V4L2_PIX_FMT_NV12:
++	default:
++		pixmp_op->width = ALIGN(event.width, 128);
++		pixmp_op->height = ALIGN(event.height, 32);
++		pixmp_op->plane_fmt[0].bytesperline = ALIGN(event.width, 128);
++		break;
++	}
+ 	pixmp_op->plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
+ 
+ 	matrix_coeff =  FIELD_GET(GENMASK(7, 0), event.colour_space);
+@@ -166,7 +185,8 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
+ 	dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+ 	dst_q->min_reqbufs_allocation = inst->buffers[BUF_OUTPUT].min_count;
+ 
+-	if (event.bit_depth || !event.pic_struct) {
++	if ((event.bit_depth != HFI_BITDEPTH_8 && event.bit_depth != HFI_BITDEPTH_10) ||
++	    !event.pic_struct) {
+ 		dev_err(core->dev, "unsupported content, bit depth: %x, pic_struct = %x\n",
+ 			event.bit_depth, event.pic_struct);
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);

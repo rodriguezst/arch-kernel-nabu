@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Wed, 14 Oct 2026 19:26:06 +0530
+Subject: [PATCH] nabu: fix auto-wakeup on suspend (ln8000 IRQ and rtc-efi)
+
+---
+ drivers/power/supply/qcom_bms/ln8000_charger.c | 5 +----
+ drivers/rtc/rtc-efi.c                          | 4 ++++
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_bms/ln8000_charger.c b/drivers/power/supply/qcom_bms/ln8000_charger.c
+index 28a9ca608a2e..2edd63acb21f 100644
+--- a/drivers/power/supply/qcom_bms/ln8000_charger.c
++++ b/drivers/power/supply/qcom_bms/ln8000_charger.c
+@@ -952,12 +952,11 @@ static int ln8000_probe(struct i2c_client *client)
+ 	if (client->irq) {
+ 		ret = devm_request_threaded_irq(
+ 			dev, client->irq, NULL, ln8000_irq_handler,
+-			IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "ln8000-charger",
++			IRQF_ONESHOT, "ln8000-charger",
+ 			info);
+ 		if (ret < 0)
+ 			return dev_err_probe(dev, ret,
+ 					     "failed to request IRQ\n");
+-		enable_irq_wake(client->irq);
+ 	}
+ 
+ 	ret = qcom_bms_register_charger(dev, QCOM_BMS_CHARGER_DIRECT,
+@@ -966,8 +965,6 @@ static int ln8000_probe(struct i2c_client *client)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register with qcom_bms\n");
+ 
+-	device_init_wakeup(dev, client->irq > 0);
+-
+ 	return 0;
+ }
+ 
+diff --git a/drivers/rtc/rtc-efi.c b/drivers/rtc/rtc-efi.c
+index a8c18ebc5599..0a605e5d1d49 100644
+--- a/drivers/rtc/rtc-efi.c
++++ b/drivers/rtc/rtc-efi.c
+@@ -251,11 +251,15 @@ static int __init efi_rtc_probe(struct platform_device *dev)
+ 	efi_time_t eft;
+ 	efi_time_cap_t cap;
+ 	efi_bool_t enabled, pending;
++	struct rtc_time tm;
+ 
+ 	/* First check if the RTC is usable */
+ 	if (efi.get_time(&eft, &cap) != EFI_SUCCESS)
+ 		return -ENODEV;
+ 
++	if (!convert_from_efi_time(&eft, &tm))
++		return -ENODEV;
++
+ 	rtc = devm_rtc_allocate_device(&dev->dev);
+ 	if (IS_ERR(rtc))
+ 		return PTR_ERR(rtc);

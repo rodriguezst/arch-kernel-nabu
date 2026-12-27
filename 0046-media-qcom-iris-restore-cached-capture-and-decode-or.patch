@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 14:09:58 +0530
+Subject: [PATCH] media: qcom: iris: restore cached capture and decode order
+ for legacy VPU5
+
+Restore out-of-tree Iris1/SM8150 features dropped during the 7.3 rebase
+that are required by iris-vaapi for browser hardware video decoding:
+
+- cached_capture module param for cacheable CAPTURE MMAP buffers.
+- V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY & _ENABLE controls.
+- HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER decode-order output config.
+
+Signed-off-by: Kumarjy <kumrjy1@gmail.com>
+---
+ drivers/media/platform/qcom/iris/iris_ctrls.c | 36 +++++++++++++++++--
+ .../qcom/iris/iris_hfi_gen1_command.c         | 11 ++++++
+ .../qcom/iris/iris_hfi_gen1_defines.h         |  4 +++
+ .../media/platform/qcom/iris/iris_instance.h  |  2 ++
+ drivers/media/platform/qcom/iris/iris_vb2.c   | 28 +++++++++++++++
+ drivers/media/platform/qcom/iris/iris_vdec.c  | 19 ++++++++++
+ 6 files changed, 97 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_ctrls.c b/drivers/media/platform/qcom/iris/iris_ctrls.c
+index 232be0cb7fa0..8ad03c996f21 100644
+--- a/drivers/media/platform/qcom/iris/iris_ctrls.c
++++ b/drivers/media/platform/qcom/iris/iris_ctrls.c
+@@ -313,6 +313,22 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
+ 	struct platform_inst_fw_cap *cap;
+ 	struct vb2_queue *q;
+ 
++	q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
++	switch (ctrl->id) {
++	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY:
++		if (inst->domain != DECODER || vb2_is_streaming(q))
++			return -EINVAL;
++		inst->display_delay = ctrl->val;
++		return 0;
++	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE:
++		if (inst->domain != DECODER || vb2_is_streaming(q))
++			return -EINVAL;
++		inst->display_delay_enable = ctrl->val;
++		return 0;
++	default:
++		break;
++	}
++
+ 	cap = &inst->fw_caps[0];
+ 	cap_id = iris_get_cap_id(ctrl->id);
+ 	if (!iris_valid_cap_id(cap_id))
+@@ -351,12 +367,17 @@ int iris_ctrls_init(struct iris_inst *inst)
+ 			num_ctrls++;
+ 	}
+ 
+-	/* Adding 1 to num_ctrls to include
++	/* Adding extra_ctrls to num_ctrls to include
+ 	 * V4L2_CID_MIN_BUFFERS_FOR_CAPTURE for decoder and
+-	 * V4L2_CID_MIN_BUFFERS_FOR_OUTPUT for encoder
++	 * V4L2_CID_MIN_BUFFERS_FOR_OUTPUT for encoder plus
++	 * display delay controls on legacy VPU5
+ 	 */
++	u32 extra_ctrls = 1;
+ 
+-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, num_ctrls + 1);
++	if (inst->domain == DECODER && inst->core->iris_platform_data->legacy_vpu5)
++		extra_ctrls += 2;
++
++	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, num_ctrls + extra_ctrls);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -399,6 +420,15 @@ int iris_ctrls_init(struct iris_inst *inst)
+ 	if (inst->domain == DECODER) {
+ 		v4l2_ctrl_new_std(&inst->ctrl_handler, NULL,
+ 				  V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 1, 32, 1, 4);
++
++		if (inst->core->iris_platform_data->legacy_vpu5) {
++			v4l2_ctrl_new_std(&inst->ctrl_handler, &iris_ctrl_ops,
++					  V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY,
++					  0, 16383, 1, 0);
++			v4l2_ctrl_new_std(&inst->ctrl_handler, &iris_ctrl_ops,
++					  V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE,
++					  0, 1, 1, 0);
++		}
+ 	} else {
+ 		v4l2_ctrl_new_std(&inst->ctrl_handler, NULL,
+ 				  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 4);
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+index b5aaf95c8c0e..3247e394c1ff 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+@@ -689,6 +689,17 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
+ 		packet->shdr.hdr.size += sizeof(*multi);
+ 		break;
+ 	}
++	case HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER: {
++		u32 *order = pdata;
++
++		if (*order != HFI_OUTPUT_ORDER_DECODE &&
++		    *order != HFI_OUTPUT_ORDER_DISPLAY)
++			return -EINVAL;
++
++		packet->data[1] = *order;
++		packet->shdr.hdr.size += sizeof(u32);
++		break;
++	}
+ 	case HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL: {
+ 		struct hfi_buffer_size_actual *in = pdata, *sz = prop_data;
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h b/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
+index 899f46fe6d54..007c6e026cf0 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
+@@ -70,9 +70,13 @@
+ 
+ #define HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS		0x202001
+ 
++#define HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER		0x1203005
+ #define HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS		0x120300e
+ #define HFI_PROPERTY_CONFIG_VDEC_ENTROPY		0x1204004
+ 
++#define HFI_OUTPUT_ORDER_DISPLAY			0x1000001
++#define HFI_OUTPUT_ORDER_DECODE				0x1000002
++
+ #define HFI_BUFFER_INPUT				0x1
+ #define HFI_BUFFER_OUTPUT				0x2
+ #define HFI_BUFFER_OUTPUT2				0x3
+diff --git a/drivers/media/platform/qcom/iris/iris_instance.h b/drivers/media/platform/qcom/iris/iris_instance.h
+index 8d183919e5fa..666b7f798c39 100644
+--- a/drivers/media/platform/qcom/iris/iris_instance.h
++++ b/drivers/media/platform/qcom/iris/iris_instance.h
+@@ -131,6 +131,8 @@ struct iris_inst {
+ 	u32				enc_scale_height;
+ 	u32				hfi_layer_type;
+ 	u32				hfi_layer_count;
++	u32				display_delay;
++	bool				display_delay_enable;
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index 8faf709c26c1..7ce32311b358 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/dma-mapping.h>
++#include <linux/module.h>
+ #include <media/videobuf2-dma-contig.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-mem2mem.h>
+@@ -14,6 +16,23 @@
+ #include "iris_venc.h"
+ #include "iris_power.h"
+ 
++static bool cached_capture;
++module_param(cached_capture, bool, 0444);
++MODULE_PARM_DESC(cached_capture,
++		 "Use cacheable H.264/HEVC/VP9 CAPTURE MMAP buffers on legacy Iris1");
++
++static bool iris1_use_cached_capture(struct iris_inst *inst,
++				     struct vb2_queue *q)
++{
++	return cached_capture &&
++	       inst->core->iris_platform_data->legacy_vpu5 &&
++	       (inst->codec == V4L2_PIX_FMT_H264 ||
++		inst->codec == V4L2_PIX_FMT_HEVC ||
++		inst->codec == V4L2_PIX_FMT_VP9) &&
++	       V4L2_TYPE_IS_CAPTURE(q->type) &&
++	       q->memory == VB2_MEMORY_MMAP;
++}
++
+ static int iris_check_inst_mbpf(struct iris_inst *inst)
+ {
+ 	struct platform_inst_caps *caps;
+@@ -119,6 +138,15 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
+ 	core = inst->core;
+ 	f = V4L2_TYPE_IS_OUTPUT(q->type) ? inst->fmt_src : inst->fmt_dst;
+ 
++	if (iris1_use_cached_capture(inst, q)) {
++		q->dma_dir = DMA_FROM_DEVICE;
++		q->non_coherent_mem = true;
++		dev_info(core->dev,
++			 "Iris1: using cacheable %s CAPTURE MMAP buffers\n",
++			 inst->codec == V4L2_PIX_FMT_H264 ? "H.264" :
++			 inst->codec == V4L2_PIX_FMT_HEVC ? "HEVC" : "VP9");
++	}
++
+ 	if (*num_planes) {
+ 		if (*num_planes != f->fmt.pix_mp.num_planes ||
+ 		    sizes[0] < f->fmt.pix_mp.plane_fmt[0].sizeimage)
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.c b/drivers/media/platform/qcom/iris/iris_vdec.c
+index 7f89e745a4b1..fd749659cc2c 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -9,6 +9,7 @@
+ #include "iris_buffer.h"
+ #include "iris_common.h"
+ #include "iris_ctrls.h"
++#include "iris_hfi_gen1_defines.h"
+ #include "iris_instance.h"
+ #include "iris_power.h"
+ #include "iris_vdec.h"
+@@ -356,6 +357,24 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
+ 	if (ret)
+ 		return ret;
+ 
++	if (inst->core->iris_platform_data->legacy_vpu5 &&
++	    inst->display_delay_enable && !inst->display_delay) {
++		const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
++		u32 output_order = HFI_OUTPUT_ORDER_DECODE;
++
++		ret = hfi_ops->session_set_property(inst,
++						     HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER,
++						     HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
++						     HFI_PAYLOAD_U32_ENUM, &output_order,
++						     sizeof(output_order));
++		if (ret) {
++			dev_err(inst->core->dev,
++				"Iris1: setting decode-order output failed: %d\n",
++				ret);
++			return ret;
++		}
++	}
++
+ 	ret = iris_alloc_and_queue_persist_bufs(inst, BUF_PERSIST);
+ 	if (ret)
+ 		return ret;

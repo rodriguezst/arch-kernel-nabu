@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 13:36:35 +0530
+Subject: [PATCH] kernel: power/irq/time: remove out-of-tree s2idle grace hacks
+
+Eliminate downstream s2idle grace period workarounds from core kernel
+subsystems:
+- kernel/power/suspend.c: drop clocksource/arm_arch_timer.h include,
+  PM_S2IDLE_GRACE_MSEC, and pm_s2idle_grace_* functions/exports.
+- include/linux/suspend.h: drop pm_s2idle_grace_* prototypes and stubs.
+- kernel/irq/chip.c, pm.c, internals.h: restore standard upstream
+  void irq_pm_handle_wakeup(struct irq_desc *desc) and remove
+  phantom wakeup filter.
+- kernel/time/tick-common.c: drop pm_s2idle_grace_start() and
+  pm_s2idle_grace_end() hooks from tick_freeze/tick_unfreeze.
+
+Power-key bounce is now properly managed within the driver itself.
+---
+ include/linux/suspend.h   | 15 ---------
+ kernel/irq/chip.c         |  7 -----
+ kernel/irq/internals.h    |  4 +--
+ kernel/irq/pm.c           |  7 +----
+ kernel/power/suspend.c    | 65 ---------------------------------------
+ kernel/time/tick-common.c |  3 --
+ 6 files changed, 3 insertions(+), 98 deletions(-)
+
+diff --git a/include/linux/suspend.h b/include/linux/suspend.h
+index d03b3e50ba21..9199178d61d8 100644
+--- a/include/linux/suspend.h
++++ b/include/linux/suspend.h
+@@ -258,17 +258,6 @@ extern void __init pm_states_init(void);
+ extern void s2idle_set_ops(const struct platform_s2idle_ops *ops);
+ extern void s2idle_wake(void);
+ 
+-/*
+- * s2idle freeze-transition grace period.  A platform may opt one known-bad
+- * wake IRQ into this window when an electrical edge is generated while the
+- * last CPU freezes timekeeping.  Only that IRQ is passed to its regular
+- * handler instead of aborting s2idle; all other wake IRQs retain their normal
+- * behaviour.
+- */
+-extern void pm_s2idle_grace_start(void);
+-extern void pm_s2idle_grace_end(void);
+-extern void pm_s2idle_set_wake_irq(int irq);
+-extern bool pm_s2idle_grace_ignore_wakeup_irq(unsigned int irq);
+ 
+ /**
+  * arch_suspend_disable_irqs - disable IRQs for suspend
+@@ -312,10 +301,6 @@ static inline bool idle_should_enter_s2idle(void) { return false; }
+ static inline void __init pm_states_init(void) {}
+ static inline void s2idle_set_ops(const struct platform_s2idle_ops *ops) {}
+ static inline void s2idle_wake(void) {}
+-static inline void pm_s2idle_grace_start(void) {}
+-static inline void pm_s2idle_grace_end(void) {}
+-static inline void pm_s2idle_set_wake_irq(int irq) {}
+-static inline bool pm_s2idle_grace_ignore_wakeup_irq(unsigned int irq) { return false; }
+ #endif /* !CONFIG_SUSPEND */
+ 
+ static inline bool pm_suspend_in_progress(void)
+diff --git a/kernel/irq/chip.c b/kernel/irq/chip.c
+index e88b115f45fc..de754db414d1 100644
+--- a/kernel/irq/chip.c
++++ b/kernel/irq/chip.c
+@@ -496,13 +496,6 @@ static bool irq_can_handle_pm(struct irq_desc *desc)
+ 	 * event.
+ 	 */
+ 	if (unlikely(irqd_has_set(irqd, IRQD_WAKEUP_ARMED))) {
+-		/*
+-		 * A platform may opt in exactly one known-phantom s2idle IRQ.
+-		 * While its grace window is open the helper declines to clear
+-		 * IRQD_WAKEUP_ARMED and records no wakeup, so the glitch lets
+-		 * s2idle settle instead of aborting it.  Either way the IRQ is
+-		 * left to the normal handling path below.
+-		 */
+ 		irq_pm_handle_wakeup(desc);
+ 		return false;
+ 	}
+diff --git a/kernel/irq/internals.h b/kernel/irq/internals.h
+index cda9d9ee3160..703a062be878 100644
+--- a/kernel/irq/internals.h
++++ b/kernel/irq/internals.h
+@@ -303,11 +303,11 @@ static inline bool irq_is_nmi(struct irq_desc *desc)
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
+-bool irq_pm_handle_wakeup(struct irq_desc *desc);
++void irq_pm_handle_wakeup(struct irq_desc *desc);
+ void irq_pm_install_action(struct irq_desc *desc, struct irqaction *action);
+ void irq_pm_remove_action(struct irq_desc *desc, struct irqaction *action);
+ #else
+-static inline bool irq_pm_handle_wakeup(struct irq_desc *desc) { return true; }
++static inline void irq_pm_handle_wakeup(struct irq_desc *desc) { }
+ static inline void
+ irq_pm_install_action(struct irq_desc *desc, struct irqaction *action) { }
+ static inline void
+diff --git a/kernel/irq/pm.c b/kernel/irq/pm.c
+index 19a34a31dde9..99ff65466d87 100644
+--- a/kernel/irq/pm.c
++++ b/kernel/irq/pm.c
+@@ -13,18 +13,13 @@
+ 
+ #include "internals.h"
+ 
+-bool irq_pm_handle_wakeup(struct irq_desc *desc)
++void irq_pm_handle_wakeup(struct irq_desc *desc)
+ {
+-	/* A platform may opt in exactly one known-phantom s2idle IRQ. */
+-	if (pm_s2idle_grace_ignore_wakeup_irq(irq_desc_get_irq(desc)))
+-		return false;
+-
+ 	irqd_clear(&desc->irq_data, IRQD_WAKEUP_ARMED);
+ 	desc->istate |= IRQS_SUSPENDED | IRQS_PENDING;
+ 	desc->depth++;
+ 	irq_disable(desc);
+ 	pm_system_irq_wakeup(irq_desc_get_irq(desc));
+-	return true;
+ }
+ 
+ /*
+diff --git a/kernel/power/suspend.c b/kernel/power/suspend.c
+index 54b3b00b1606..3c11c29c7936 100644
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -19,10 +19,6 @@
+ #include <linux/gfp.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+-#include <linux/ktime.h>
+-#include <linux/math64.h>
+-#include <linux/timekeeping.h>
+-#include <clocksource/arm_arch_timer.h>
+ #include <linux/list.h>
+ #include <linux/mm.h>
+ #include <linux/slab.h>
+@@ -87,67 +83,6 @@ void s2idle_set_ops(const struct platform_s2idle_ops *ops)
+ 	unlock_system_sleep(sleep_flags);
+ }
+ 
+-#define PM_S2IDLE_GRACE_MSEC		300
+-
+-static u64 s2idle_grace_end_ns;
+-static bool s2idle_grace_active;
+-static int s2idle_grace_wake_irq = -1;
+-
+-/*
+- * Time source for the grace window.  ktime_get_ns() is frozen by
+- * timekeeping_suspend() for the whole s2idle sleep and re-inserted at the
+- * frozen value on resume, so a wall-clock grace can never expire while the
+- * system is asleep and would swallow real wake events (e.g. the power key).
+- * The ARM system counter keeps counting while timekeeping is frozen, so use
+- * it to measure real elapsed time.  The ktime fallback is only for platforms
+- * without the arch timer.
+- */
+-static u64 s2idle_grace_now_ns(void)
+-{
+-	if (arch_timer_read_counter && arch_timer_get_rate())
+-		return mul_u64_u32_div(arch_timer_read_counter(),
+-				       NSEC_PER_SEC, arch_timer_get_rate());
+-
+-	return ktime_get_ns();
+-}
+-
+-void pm_s2idle_grace_start(void)
+-{
+-	if (READ_ONCE(pm_suspend_target_state) != PM_SUSPEND_TO_IDLE ||
+-	    READ_ONCE(s2idle_grace_wake_irq) < 0)
+-		return;
+-
+-	WRITE_ONCE(s2idle_grace_end_ns,
+-		   s2idle_grace_now_ns() + (PM_S2IDLE_GRACE_MSEC * NSEC_PER_MSEC));
+-	WRITE_ONCE(s2idle_grace_active, true);
+-}
+-EXPORT_SYMBOL_GPL(pm_s2idle_grace_start);
+-
+-void pm_s2idle_grace_end(void)
+-{
+-	WRITE_ONCE(s2idle_grace_active, false);
+-}
+-EXPORT_SYMBOL_GPL(pm_s2idle_grace_end);
+-
+-void pm_s2idle_set_wake_irq(int irq)
+-{
+-	WRITE_ONCE(s2idle_grace_wake_irq, irq);
+-}
+-EXPORT_SYMBOL_GPL(pm_s2idle_set_wake_irq);
+-
+-bool pm_s2idle_grace_ignore_wakeup_irq(unsigned int irq)
+-{
+-	if (!READ_ONCE(s2idle_grace_active))
+-		return false;
+-
+-	if (READ_ONCE(pm_suspend_target_state) != PM_SUSPEND_TO_IDLE ||
+-	    irq != READ_ONCE(s2idle_grace_wake_irq))
+-		return false;
+-
+-	return s2idle_grace_now_ns() < READ_ONCE(s2idle_grace_end_ns);
+-}
+-EXPORT_SYMBOL_GPL(pm_s2idle_grace_ignore_wakeup_irq);
+-
+ static void s2idle_begin(void)
+ {
+ 	s2idle_state = S2IDLE_STATE_NONE;
+diff --git a/kernel/time/tick-common.c b/kernel/time/tick-common.c
+index ce5228454e4d..6a9198a4279b 100644
+--- a/kernel/time/tick-common.c
++++ b/kernel/time/tick-common.c
+@@ -17,7 +17,6 @@
+ #include <linux/profile.h>
+ #include <linux/sched.h>
+ #include <linux/module.h>
+-#include <linux/suspend.h>
+ #include <trace/events/power.h>
+ 
+ #include <asm/irq_regs.h>
+@@ -538,7 +537,6 @@ void tick_freeze(void)
+ 		 */
+ 		lock_map_acquire_try(&tick_freeze_map);
+ 		system_state = SYSTEM_SUSPEND;
+-		pm_s2idle_grace_start();
+ 		sched_clock_suspend();
+ 		timekeeping_suspend();
+ 		lock_map_release(&tick_freeze_map);
+@@ -569,7 +567,6 @@ void tick_unfreeze(void)
+ 		 * tick_freeze_lock.
+ 		 */
+ 		lock_map_acquire_try(&tick_freeze_map);
+-		pm_s2idle_grace_end();
+ 		timekeeping_resume();
+ 		sched_clock_resume();
+ 		lock_map_release(&tick_freeze_map);

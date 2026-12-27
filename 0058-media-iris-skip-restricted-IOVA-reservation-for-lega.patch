@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 15:51:12 +0530
+Subject: [PATCH] media: iris: skip restricted IOVA reservation for legacy VPU5
+
+Upstream commit 190082e89a42 ("media: iris: Fix iova allocation from
+restrict region") reserved IOVA addresses 0x0 to 0x25800000 (600 MB)
+unconditionally.
+
+On SM8150 (legacy_vpu5), TrustZone limits the entire video memory window
+to 0 - 600 MB (tz_cp_config_vpu2). Reserving this entire range forces VPU
+queues and packet buffers into addresses >= 0x25800000, causing session
+initialization (HFI_CMD_SYS_SESSION_INIT) to time out and breaking hardware
+video decoding.
+
+Skip this reservation on platforms where legacy_vpu5 is set so hardware
+video decoding works on SM8150.
+---
+ drivers/media/platform/qcom/iris/iris_probe.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_probe.c b/drivers/media/platform/qcom/iris/iris_probe.c
+index 2ed7d122ec99..3dd7e4315908 100644
+--- a/drivers/media/platform/qcom/iris/iris_probe.c
++++ b/drivers/media/platform/qcom/iris/iris_probe.c
+@@ -329,10 +329,12 @@ static int iris_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
+-				       IRIS_NP_RESERVE_IOVA_SIZE);
+-	if (ret)
+-		return ret;
++	if (!core->iris_platform_data->legacy_vpu5) {
++		ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
++					       IRIS_NP_RESERVE_IOVA_SIZE);
++		if (ret)
++			return ret;
++	}
+ 
+ 	iris_session_init_caps(core);
+ 

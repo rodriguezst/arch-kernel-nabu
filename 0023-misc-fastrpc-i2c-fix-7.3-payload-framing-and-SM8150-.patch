@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 17:08:44 +0530
+Subject: [PATCH] misc: fastrpc & i2c: fix 7.3 payload framing and SM8150 I2C
+ clock selection
+
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ drivers/i2c/busses/i2c-qcom-geni.c |  5 ++++-
+ drivers/misc/fastrpc.c             | 15 ++++++++++-----
+ 2 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-qcom-geni.c b/drivers/i2c/busses/i2c-qcom-geni.c
+index e9bf342f9a7e..65b63252c107 100644
+--- a/drivers/i2c/busses/i2c-qcom-geni.c
++++ b/drivers/i2c/busses/i2c-qcom-geni.c
+@@ -251,7 +251,10 @@ static int qcom_geni_i2c_conf(struct geni_se *se, unsigned long freq)
+ 	const struct geni_i2c_clk_fld *itr = gi2c->clk_fld;
+ 	u32 val;
+ 
+-	writel_relaxed(gi2c->clk_idx, gi2c->se.base + SE_GENI_CLK_SEL);
++	if (of_machine_is_compatible("qcom,sm8150"))
++		writel_relaxed(0, gi2c->se.base + SE_GENI_CLK_SEL);
++	else
++		writel_relaxed(gi2c->clk_idx & CLK_SEL_MSK, gi2c->se.base + SE_GENI_CLK_SEL);
+ 
+ 	val = (itr->clk_div << CLK_DIV_SHFT) | SER_CLK_EN;
+ 	writel_relaxed(val, gi2c->se.base + GENI_SER_M_CLK_CFG);
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index d31c8ead20ab..4acd267419b5 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -1159,8 +1159,10 @@ static int fastrpc_get_meta_size(struct fastrpc_invoke_ctx *ctx)
+ 		sizeof(struct fastrpc_invoke_buf) +
+ 		sizeof(struct fastrpc_phy_page)) * ctx->nscalars +
+ 		sizeof(u64) * FASTRPC_MAX_FDLIST +
+-		sizeof(u32) * FASTRPC_MAX_CRCLIST +
+-		sizeof(u32);
++		sizeof(u32) * FASTRPC_MAX_CRCLIST;
++
++	if (ctx->fl->cctx->poll_mode_supported)
++		size += sizeof(u32);
+ 
+ 	return size;
+ }
+@@ -1258,8 +1260,11 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
+ 	list = fastrpc_invoke_buf_start(rpra, ctx->nscalars);
+ 	pages = fastrpc_phy_page_start(list, ctx->nscalars);
+ 	ctx->fdlist = (u64 *)(pages + ctx->nscalars);
+-	ctx->poll_addr = (u32 *)((uintptr_t)ctx->fdlist + sizeof(u64) * FASTRPC_MAX_FDLIST +
+-			     sizeof(u32) * FASTRPC_MAX_CRCLIST);
++	if (ctx->fl->cctx->poll_mode_supported)
++		ctx->poll_addr = (u32 *)((uintptr_t)ctx->fdlist + sizeof(u64) * FASTRPC_MAX_FDLIST +
++				     sizeof(u32) * FASTRPC_MAX_CRCLIST);
++	else
++		ctx->poll_addr = NULL;
+ 
+ 	args = (uintptr_t)ctx->buf->virt + metalen;
+ 	rlen = pkt_size - metalen;
+@@ -1503,7 +1508,7 @@ static int fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
+ {
+ 	int err;
+ 
+-	if (ctx->is_polled) {
++	if (ctx->is_polled && ctx->poll_addr) {
+ 		err = poll_for_remote_response(ctx);
+ 		if (!err)
+ 			return 0;

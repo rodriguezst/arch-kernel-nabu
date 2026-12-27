@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 10:21:15 +0530
+Subject: [PATCH] gpiolib: migrate max77826, nt36xxx and xiaomi_keyboard to
+ gpiod and drop of_gpio.h
+
+---
+ .../misc/xiaomi_keyboard/xiaomi_keyboard.c    | 31 +++++------
+ drivers/input/touchscreen/nt36523/nt36xxx.c   | 12 ++++-
+ drivers/regulator/max77826-regulator.c        | 26 ++++------
+ include/linux/of_gpio.h                       | 51 -------------------
+ 4 files changed, 36 insertions(+), 84 deletions(-)
+ delete mode 100755 include/linux/of_gpio.h
+
+diff --git a/drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c b/drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c
+index 79b41bec4c0c..342df5368118 100644
+--- a/drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c
++++ b/drivers/input/misc/xiaomi_keyboard/xiaomi_keyboard.c
+@@ -4,7 +4,6 @@
+ #include <linux/io.h>
+ #include <linux/gpio/machine.h>
+ #include <linux/gpio/consumer.h>
+-#include <linux/of_gpio.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
+@@ -203,31 +202,33 @@ static int xiaomi_keyboard_resetup_gpio(struct xiaomi_keyboard_platdata *pdata)
+ #ifdef CONFIG_OF
+ static int xiaomi_keyboard_parse_dt(struct device *dev)
+ {
+-	struct device_node *np = dev->of_node;
+ 	struct xiaomi_keyboard_platdata *pdata;
++	struct gpio_desc *desc;
+ 
+ 	pdata = mdata->pdata;
+ 
+-	pdata->rst_gpio = of_get_named_gpio(np, "xiaomi-keyboard,rst-gpio", 0);
+-	if (pdata->rst_gpio < 0) {
+-		MI_KB_ERR("failed to get rst gpio: %d\n", pdata->rst_gpio);
+-		return pdata->rst_gpio;
++	desc = devm_gpiod_get_optional(dev, "xiaomi-keyboard,rst", GPIOD_OUT_LOW);
++	if (IS_ERR(desc)) {
++		MI_KB_ERR("failed to get rst gpio\n");
++		return PTR_ERR(desc);
+ 	}
++	pdata->rst_gpio = desc ? desc_to_gpio(desc) : -EINVAL;
+ 	MI_KB_INFO("xiaomi-kb,reset-gpio=%d\n", pdata->rst_gpio);
+ 
+-	pdata->in_irq_gpio =
+-		of_get_named_gpio(np, "xiaomi-keyboard,in-irq-gpio", 0);
+-	if (pdata->in_irq_gpio < 0) {
+-		MI_KB_ERR("failed to get in-irq gpio: %d\n", pdata->in_irq_gpio);
+-		return pdata->in_irq_gpio;
++	desc = devm_gpiod_get_optional(dev, "xiaomi-keyboard,in-irq", GPIOD_IN);
++	if (IS_ERR(desc)) {
++		MI_KB_ERR("failed to get in-irq gpio\n");
++		return PTR_ERR(desc);
+ 	}
++	pdata->in_irq_gpio = desc ? desc_to_gpio(desc) : -EINVAL;
+ 	MI_KB_INFO("xiaomi-kb,in-irq-gpio=%d\n", pdata->in_irq_gpio);
+ 
+-	pdata->vdd_gpio = of_get_named_gpio(np, "xiaomi-keyboard,vdd-gpio", 0);
+-	if (pdata->vdd_gpio < 0) {
+-		MI_KB_ERR("failed to get vdd gpio: %d\n", pdata->vdd_gpio);
+-		return pdata->vdd_gpio;
++	desc = devm_gpiod_get_optional(dev, "xiaomi-keyboard,vdd", GPIOD_OUT_LOW);
++	if (IS_ERR(desc)) {
++		MI_KB_ERR("failed to get vdd gpio\n");
++		return PTR_ERR(desc);
+ 	}
++	pdata->vdd_gpio = desc ? desc_to_gpio(desc) : -EINVAL;
+ 	MI_KB_INFO("xiaomi-kb,vdd-gpio=%d\n", pdata->vdd_gpio);
+ 
+ 	return 0;
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 925a376c9739..e54b32498d22 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -24,7 +24,7 @@
+ #include <linux/proc_fs.h>
+ #include <linux/input/mt.h>
+ #include <linux/debugfs.h>
+-#include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/of_irq.h>
+ 
+ #ifdef CONFIG_DRM
+@@ -551,7 +551,15 @@ static int32_t nvt_parse_dt(struct device *dev)
+ 	struct device_node *np = dev->of_node;
+ 	int32_t ret = 0;
+ 
+-	ts->irq_gpio = of_get_named_gpio(np, "novatek,irq-gpio", 0);
++	struct gpio_desc *irq_desc;
++
++	irq_desc = devm_gpiod_get_optional(dev, "novatek,irq", GPIOD_IN);
++	if (IS_ERR(irq_desc))
++		return PTR_ERR(irq_desc);
++	if (irq_desc)
++		ts->irq_gpio = desc_to_gpio(irq_desc);
++	else
++		ts->irq_gpio = -EINVAL;
+ 	NVT_LOG("novatek,irq-gpio=%d\n", ts->irq_gpio);
+ 
+ 	ts->pen_support = of_property_read_bool(np, "novatek,pen-support");
+diff --git a/drivers/regulator/max77826-regulator.c b/drivers/regulator/max77826-regulator.c
+index da803e2bb52d..0c2d3a8635e3 100644
+--- a/drivers/regulator/max77826-regulator.c
++++ b/drivers/regulator/max77826-regulator.c
+@@ -14,8 +14,7 @@
+ #include <linux/regulator/of_regulator.h>
+ #include <linux/i2c.h>
+ #include <linux/regmap.h>
+-#include <linux/gpio.h>
+-#include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
+ 
+ enum max77826_registers {
+ 	MAX77826_REG_INT_SRC = 0x00,
+@@ -155,7 +154,7 @@ enum max77826_regulators {
+ 
+ struct max77826_regulator_info {
+ 	struct regmap *regmap;
+-	int enable_gpio;
++	struct gpio_desc *enable_gpio;
+ };
+ 
+ static const struct regmap_config max77826_regmap_config = {
+@@ -241,7 +240,7 @@ static int max77826_i2c_probe(struct i2c_client *client)
+ 	struct regulator_config config = {};
+ 	struct regulator_dev *rdev;
+ 	struct regmap *regmap;
+-	int i, rc;
++	int i;
+ 
+ 	info = devm_kzalloc(dev, sizeof(struct max77826_regulator_info),
+ 				GFP_KERNEL);
+@@ -256,16 +255,11 @@ static int max77826_i2c_probe(struct i2c_client *client)
+ 
+ 	info->regmap = regmap;
+ 
+-	info->enable_gpio = of_get_named_gpio(dev->of_node, "maxim,enable-gpio", 0);
+-	if (gpio_is_valid(info->enable_gpio)) {
+-		rc = devm_gpio_request_one(dev, info->enable_gpio, 
+-					   GPIOF_OUT_INIT_HIGH, "MAX77826 ENABLE");
+-		if (rc) {
+-			dev_err(dev, "Failed to request enable GPIO %d: %d\n",
+-				info->enable_gpio, rc);
+-			return rc;
+-		}
+-	}
++	info->enable_gpio = devm_gpiod_get_optional(dev, "maxim,enable",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(info->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(info->enable_gpio),
++				     "Failed to get enable GPIO\n");
+ 
+ 	i2c_set_clientdata(client, info);
+ 
+@@ -290,8 +284,8 @@ static void max77826_i2c_remove(struct i2c_client *client)
+ {
+ 	struct max77826_regulator_info *info = i2c_get_clientdata(client);
+ 
+-	if (gpio_is_valid(info->enable_gpio))
+-		gpio_set_value(info->enable_gpio, 0);
++	if (info->enable_gpio)
++		gpiod_set_value_cansleep(info->enable_gpio, 0);
+ }
+ 
+ static const struct of_device_id __maybe_unused max77826_of_match[] = {
+diff --git a/include/linux/of_gpio.h b/include/linux/of_gpio.h
+deleted file mode 100755
+index a5eb8424e9ff..000000000000
+--- a/include/linux/of_gpio.h
++++ /dev/null
+@@ -1,51 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0 */
+-/*
+- * Compatibility shim for out-of-tree drivers that still use the legacy
+- * of_get_named_gpio() API, which was removed in the 7.x series.
+- *
+- * Returns a legacy global GPIO number (not a descriptor), matching the old
+- * semantics, so callers can keep using gpio_is_valid()/gpio_request_one()
+- * etc.  Requires CONFIG_GPIOLIB_LEGACY.
+- */
+-#ifndef __LINUX_OF_GPIO_H
+-#define __LINUX_OF_GPIO_H
+-
+-#include <linux/err.h>
+-#include <linux/of.h>
+-#include <linux/string.h>
+-#include <linux/gpio/consumer.h>
+-
+-static inline int of_get_named_gpio(struct device_node *np,
+-				    const char *propname, int index)
+-{
+-	struct gpio_desc *desc;
+-	char con_id[64];
+-	size_t len;
+-
+-	if (!np || !propname)
+-		return -EINVAL;
+-
+-	len = strlen(propname);
+-	if (len >= 6 && !strcmp(propname + len - 6, "-gpios"))
+-		len -= 6;
+-	else if (len >= 5 && !strcmp(propname + len - 5, "-gpio"))
+-		len -= 5;
+-
+-	if (len >= sizeof(con_id))
+-		return -EINVAL;
+-
+-	memcpy(con_id, propname, len);
+-	con_id[len] = '\0';
+-
+-	desc = fwnode_gpiod_get_index(&np->fwnode, con_id, index,
+-				      GPIOD_ASIS, NULL);
+-	if (IS_ERR(desc))
+-		return PTR_ERR(desc);
+-
+-	index = desc_to_gpio(desc);
+-	gpiod_put(desc);
+-
+-	return index;
+-}
+-
+-#endif /* __LINUX_OF_GPIO_H */

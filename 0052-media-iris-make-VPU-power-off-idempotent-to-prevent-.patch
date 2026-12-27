@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:34:17 +0530
+Subject: [PATCH] media: iris: make VPU power-off idempotent to prevent GDSC
+ underflow
+
+iris_vpu_power_off() can be called from both session deinit and runtime PM.
+Powering off twice causes power domain runtime PM usage count underflow (-22)
+which wedges the VPU and hangs subsequent system suspends. Add a vpu_powered
+flag so duplicate power-off calls are safely ignored.
+
+Signed-off-by: Kumarjy <kumrjy1@gmail.com>
+---
+ drivers/media/platform/qcom/iris/iris_core.h       | 1 +
+ drivers/media/platform/qcom/iris/iris_vpu_common.c | 6 ++++++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_core.h b/drivers/media/platform/qcom/iris/iris_core.h
+index d22d8bc208c1..2ef2cb80cf4c 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.h
++++ b/drivers/media/platform/qcom/iris/iris_core.h
+@@ -133,6 +133,7 @@ struct iris_core {
+ 	struct llcc_slice_desc			*llcc_slices[2];
+ 	bool					llcc_active;
+ 	bool					syscache_set;
++	bool					vpu_powered;
+ };
+ 
+ int iris_core_init(struct iris_core *core);
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_common.c b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+index 1de37af9ff90..53ef52bf365f 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_common.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+@@ -311,6 +311,10 @@ void iris_vpu_power_off(struct iris_core *core)
+ {
+ 	int i;
+ 
++	if (!core->vpu_powered)
++		return;
++	core->vpu_powered = false;
++
+ 	if (core->llcc_active) {
+ 		for (i = ARRAY_SIZE(core->llcc_slices) - 1; i >= 0; i--) {
+ 			if (core->llcc_slices[i]) {
+@@ -697,6 +701,8 @@ int iris_vpu_power_on(struct iris_core *core)
+ 	u32 freq;
+ 	int ret;
+ 
++	core->vpu_powered = true;
++
+ 	ret = iris_set_icc_bw(core, INT_MAX);
+ 	if (ret)
+ 		goto err;

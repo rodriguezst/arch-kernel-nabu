@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LilFishyChan <xiaomeng200404@gmail.com>
+Date: Wed, 4 Nov 2026 13:51:37 +0800
+Subject: [PATCH] ASoC: qcom: q6afe: recover an AFE port left running in the
+ DSP
+
+q6afe_dai_shutdown() clears is_port_started[] even when
+q6afe_port_stop() fails, and q6afe_dai_prepare() only re-sends
+DEVICE_STOP when that flag is set.  On the SLIMBUS RX port the
+DEVICE_STOP can be acked while the DSP keeps the port running (the
+codec's AFI channel is still powered when the ASoC core tears down the
+backend), so the flag and the DSP disagree and every later prepare()
+fails with ADSP_EALREADY for the rest of the boot.
+
+Keep the flag when the stop fails, clear it after a successful stop in
+prepare(), and translate ADSP_EALREADY into -EALREADY so prepare() can
+force one more stop and retry once.
+
+Found on the Xiaomi Pad 5 (SM8150 + WCD9340), where the wired headphone
+port could only be started once per boot.
+---
+ sound/soc/qcom/qdsp6/q6afe-dai.c | 20 +++++++++++++++++++-
+ sound/soc/qcom/qdsp6/q6afe.c     |  5 ++++-
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+index 920345609d2c..944da3249fd3 100644
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -377,8 +377,14 @@ static void q6afe_dai_shutdown(struct snd_pcm_substream *substream,
+ 		return;
+ 
+ 	rc = q6afe_port_stop(dai_data->port[dai->id]);
+-	if (rc < 0)
++	if (rc < 0) {
+ 		dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
++		/* Keep is_port_started set: the DSP may still be running the
++		 * port, and clearing the flag here would make every later
++		 * prepare() skip the stop and hit ADSP_EALREADY forever.
++		 */
++		return;
++	}
+ 
+ 	dai_data->is_port_started[dai->id] = false;
+ 
+@@ -397,6 +403,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+ 			dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
+ 			return rc;
+ 		}
++		dai_data->is_port_started[dai->id] = false;
+ 	}
+ 
+ 	switch (dai->id) {
+@@ -439,6 +446,17 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+ 	}
+ 
+ 	rc = q6afe_port_start(dai_data->port[dai->id]);
++	if (rc == -EALREADY) {
++		/* The DSP still runs this port while our flag says stopped
++		 * (a previous DEVICE_STOP was acked but never took effect).
++		 * Force one more stop and retry, otherwise the port stays
++		 * unusable until the ADSP is rebooted.
++		 */
++		dev_warn(dai->dev, "AFE port %x already running, resyncing\n",
++			 dai->id);
++		q6afe_port_stop(dai_data->port[dai->id]);
++		rc = q6afe_port_start(dai_data->port[dai->id]);
++	}
+ 	if (rc < 0) {
+ 		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
+ 		return rc;
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 9ac51c304ead..095ffda94202 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1107,7 +1107,10 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 	} else if (result->status > 0) {
+ 		dev_err(afe->dev, "DSP returned error[%x]\n",
+ 			result->status);
+-		ret = -EINVAL;
++		/* Keep ADSP_EALREADY distinct: q6afe-dai needs it to resync a
++		 * port that the DSP still considers running.
++		 */
++		ret = (result->status == ADSP_EALREADY) ? -EALREADY : -EINVAL;
+ 	} else {
+ 		ret = 0;
+ 	}

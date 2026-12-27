@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 10:32:45 +0530
+Subject: [PATCH] packages/linux-nabu-73: bump to 7.3.3-3 and enable pstore
+ panic capture
+
+- Set ramoops record-size to 1MB and console-size to 3MB in
+  sm8150-xiaomi-nabu-iris.dtsi so kernel panics can be captured to pstore.
+- Bump linux-nabu package to 7.3.3-3 (kernel release 7.3.3-3-krjy).
+- Update ChangeLog and STATUS.md.
+
+Signed-off-by: Kumarjy <kumrjy1@gmail.com>
+---
+ arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-iris.dtsi | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-iris.dtsi b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-iris.dtsi
+index 42bc8a4e1bee..11fbea2c79ec 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-iris.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-iris.dtsi
+@@ -7,9 +7,9 @@
+  */
+ 
+ &{/reserved-memory/ramoops@b0000000} {
+-	/* Keep the complete printk console across hard resets. */
+-	record-size = <0>;
+-	console-size = <0x400000>;
++	/* Keep 1MB for panic crash dumps and 3MB for printk console across resets. */
++	record-size = <0x100000>;
++	console-size = <0x300000>;
+ 	ecc-size = <0>;
+ };
+ 

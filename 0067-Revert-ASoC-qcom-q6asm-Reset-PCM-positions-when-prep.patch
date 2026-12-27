@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 14:52:17 +0530
+Subject: [PATCH] Revert "ASoC: qcom: q6asm: Reset PCM positions when preparing
+ a stream"
+
+This reverts commit 3cb7a7cc7afd3b658763fb80f1d33fc67551d30a.
+---
+ sound/soc/qcom/qdsp6/q6asm-dai.c | 3 ---
+ sound/soc/qcom/qdsp6/q6asm.c     | 2 --
+ 2 files changed, 5 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+index cb0da68d3109..f070894cf8f9 100644
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -297,9 +297,6 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 		prtd->state = Q6ASM_STREAM_STOPPED;
+ 	}
+ 
+-	/* ALSA resets appl_ptr for every prepare, including xrun recovery. */
+-	prtd->queue_ptr = 0;
+-
+ 	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
+ 				       prtd->phys,
+ 				       (prtd->pcm_size / prtd->periods),
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+index 89f932a421ef..d4f479472770 100644
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -522,8 +522,6 @@ int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
+ 
+ 
+ 	ac->port[dir].buf = buf;
+-	ac->port[dir].dsp_buf = 0;
+-	atomic_set(&ac->port[dir].hw_ptr, 0);
+ 
+ 	buf[0].phys = phys;
+ 	buf[0].size = period_sz;

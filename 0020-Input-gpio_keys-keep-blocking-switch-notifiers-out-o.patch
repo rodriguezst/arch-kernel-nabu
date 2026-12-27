@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mark8924 <66543222+Mark8924@users.noreply.github.com>
+Date: Mon, 19 Oct 2026 07:12:04 +0800
+Subject: [PATCH] Input: gpio_keys - keep blocking switch notifiers out of
+ hrtimers
+
+On nabu, an EV_SW GPIO with enable_notify_chain invokes a blocking
+notifier after reporting its state. The debounce path chooses an hrtimer
+solely from gpiod_cansleep(), even though the notification can sleep.
+
+A lid interrupt can enter xiaomi_keyboard_lid_notifier_callback() and
+wait on the same mutex already held by the interrupted
+keyboard_state_work(). A real device logged scheduling while atomic
+in this chain and failed to complete suspend.
+
+Keep switches with blocking notifications on the existing delayed-work
+path. Preserve the hrtimer fast path for ordinary buttons and switches.
+Existing debounce, wakeup accounting and work cancellation remain intact.
+
+Fixes: faaedd25c78f ("Linux 7.2.9 + Xiaomi Pad 5 (nabu) support")
+Assisted-by: Codex:GPT-6
+---
+ drivers/input/keyboard/gpio_keys.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/keyboard/gpio_keys.c b/drivers/input/keyboard/gpio_keys.c
+index a7ca88cdfb65..15247fe2dff4 100644
+--- a/drivers/input/keyboard/gpio_keys.c
++++ b/drivers/input/keyboard/gpio_keys.c
+@@ -572,9 +572,12 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
+ 			 * If reading the GPIO won't sleep, we can use a
+ 			 * hrtimer instead of a standard timer for the software
+ 			 * debounce, to reduce the latency as much as possible.
++			 * Switches with a blocking notifier must use the workqueue:
++			 * their callbacks may sleep even when the GPIO read cannot.
+ 			 */
+ 			bdata->debounce_use_hrtimer =
+-					!gpiod_cansleep(bdata->gpiod);
++				!gpiod_cansleep(bdata->gpiod) &&
++				!(button->type == EV_SW && button->enable_notify_chain);
+ 		}
+ 
+ 		/*

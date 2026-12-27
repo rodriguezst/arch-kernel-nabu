@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 10:12:57 +0530
+Subject: [PATCH] arm64: dts: qcom: sm8150: fix audio widgets, routing, and
+ remove dummy sound node
+
+---
+ .../boot/dts/qcom/sm8150-xiaomi-nabu.dts      | 132 +++++++++---------
+ arch/arm64/boot/dts/qcom/sm8150.dtsi          |   2 -
+ 2 files changed, 69 insertions(+), 65 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+index a63e3b72efc3..a773e6c5e703 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+@@ -243,6 +243,75 @@ event-hall-sensor {
+ 			wakeup-source;
+ 		};
+ 	};
++
++	sound: sound {
++		compatible = "qcom,sm8150-sndcard";
++		pinctrl-0 = <&quat_tdm_active
++			&quat_tdm_sd1_active>;
++		pinctrl-names = "default";
++		model = "Xiaomi Pad 5";
++
++		widgets =
++			"Speaker", "BR Speaker",
++			"Speaker", "TR Speaker",
++			"Speaker", "BL Speaker",
++			"Speaker", "TL Speaker";
++
++		audio-routing =	"RX_BIAS", "MCLK",
++			"AIF1 CAP", "MCLK",
++			"AMIC1", "MIC BIAS3",
++			"AMIC3", "MIC BIAS4",
++			"BR Speaker", "BR SPK",
++			"TR Speaker", "TR SPK",
++			"BL Speaker", "BL SPK",
++			"TL Speaker", "TL SPK";
++
++		mm1-dai-link {
++			link-name = "MultiMedia1";
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
++			};
++		};
++
++		mm2-dai-link {
++			link-name = "MultiMedia2";
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
++			};
++		};
++
++		speaker-dai-link {
++			link-name = "Speaker Playback";
++			cpu {
++				sound-dai = <&q6afedai QUATERNARY_TDM_RX_0>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&cs35l41_br 0>, <&cs35l41_tr 0>,
++					<&cs35l41_bl 0>, <&cs35l41_tl 0>;
++			};
++		};
++
++		//Bottom & Top internal microphones
++		slimcap-dai-link {
++			link-name = "SLIM Capture 1";
++			cpu {
++				sound-dai = <&q6afedai SLIMBUS_0_TX>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&wcd9340 1>; /* AIF1_CAP */
++			};
++		};
++	};
+ };
+ 
+ &apps_rsc {
+@@ -998,69 +1067,6 @@ &remoteproc_mpss {
+ 	firmware-name = "qcom/sm8150/xiaomi/nabu/modem.mbn";
+ };
+ 
+-&sound {
+-	compatible = "qcom,sm8150-sndcard";
+-	pinctrl-0 = <&quat_tdm_active
+-		&quat_tdm_sd1_active>;
+-	pinctrl-names = "default";
+-	model = "Xiaomi Pad 5";
+-
+-	audio-routing =	"RX_BIAS", "MCLK",
+-		"AIF1 CAP", "MCLK",
+-		"AMIC1", "MIC BIAS3",
+-		"AMIC3", "MIC BIAS4",
+-		"MultiMedia1 Playback", "BR SPK",
+-		"MultiMedia1 Playback", "TR SPK",
+-		"MultiMedia1 Playback", "BL SPK",
+-		"MultiMedia1 Playback", "TL SPK";
+-
+-	mm1-dai-link {
+-		link-name = "MultiMedia1";
+-		cpu {
+-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+-		};
+-	};
+-
+-	mm2-dai-link {
+-		link-name = "MultiMedia2";
+-		cpu {
+-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+-		};
+-	};
+-
+-	speaker-dai-link {
+-		link-name = "Speaker Playback";
+-		cpu {
+-			sound-dai = <&q6afedai QUATERNARY_TDM_RX_0>;
+-		};
+-
+-		platform {
+-			sound-dai = <&q6routing>;
+-		};
+-
+-		codec {
+-			sound-dai = <&cs35l41_br 0>, <&cs35l41_tr 0>,
+-				<&cs35l41_bl 0>, <&cs35l41_tl 0>;
+-		};
+-	};
+-
+-	//Bottom & Top internal microphones
+-	slimcap-dai-link {
+-		link-name = "SLIM Capture 1";
+-		cpu {
+-			sound-dai = <&q6afedai SLIMBUS_0_TX>;
+-		};
+-
+-		platform {
+-			sound-dai = <&q6routing>;
+-		};
+-
+-		codec {
+-			sound-dai = <&wcd9340 1>; /* AIF1_CAP */
+-		};
+-	};
+-};
+-
+ &spi18 {
+ 	status = "okay";
+ 
+diff --git a/arch/arm64/boot/dts/qcom/sm8150.dtsi b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+index 882b2bb75efb..cb07042d3bc3 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+@@ -4729,8 +4729,6 @@ wifi: wifi@18800000 {
+ 		};
+ 	};
+ 
+-	sound: sound {
+-	};
+ 
+ 	timer {
+ 		compatible = "arm,armv8-timer";

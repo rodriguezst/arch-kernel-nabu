@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:37:15 +0530
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-nabu: enable UFS inline
+ crypto engine
+
+---
+ arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts | 7 ++-----
+ 1 file changed, 2 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+index bc853741cbdf..b4e344b07d1d 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+@@ -1615,10 +1615,7 @@ &crypto {
+ 	status = "disabled";
+ };
+ 
+-&ufs_mem_hc {
+-	/delete-property/ qcom,ice;
+-};
+-
++/* UFS ICE: verified working on nabu (ICE v3.1.79, AES-256-XTS, 32 keyslots) */
+ &ice {
+-	status = "disabled";
++	status = "okay";
+ };

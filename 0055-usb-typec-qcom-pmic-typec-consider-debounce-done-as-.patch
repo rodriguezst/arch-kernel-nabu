@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:40:13 +0530
+Subject: [PATCH] usb: typec: qcom-pmic-typec: consider debounce done as
+ attached in get_cc
+
+In source mode (such as when powering USB-C audio headsets or passive dongles),
+PM8150B / SMB5 does not set CC_ATTACHED (bit 0) but sets TYPEC_DEBOUNCE_DONE
+(bit 3). Checking CC_ATTACHED alone causes get_cc() to falsely report
+TYPEC_CC_OPEN, causing headsets to disconnect and reconnect every 5 seconds.
+Latch attachment on both CC_ATTACHED and TYPEC_DEBOUNCE_DONE.
+
+Signed-off-by: Kumarjy <kumrjy1@gmail.com>
+---
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+index d3523435f3e0..ca38e2a6c016 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -374,7 +374,7 @@ static int qcom_pmic_typec_port_get_cc(struct tcpc_dev *tcpc,
+ 	if (ret)
+ 		goto done;
+ 
+-	attached = !!(misc & CC_ATTACHED);
++	attached = !!(misc & (CC_ATTACHED | TYPEC_DEBOUNCE_DONE));
+ 
+ 	if (pmic_typec_port->debouncing_cc) {
+ 		ret = -EBUSY;

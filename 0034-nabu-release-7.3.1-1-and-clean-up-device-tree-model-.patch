@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 20:46:52 +0530
+Subject: [PATCH] nabu: release 7.3.1-1 and clean up device tree model name
+
+- Clean up root model property in sm8150-xiaomi-nabu-camera.dtsi so product name properly displays 'Xiaomi Pad 5' instead of 'Xiaomi Pad 5 (nabu) with cameras'
+- Bump PKGBUILD pkgrel to 1 (linux-nabu 7.3.1-1) and update branch to nabu/7.3.y
+- Update ChangeLog and STATUS.md
+---
+ arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-camera.dtsi | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-camera.dtsi b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-camera.dtsi
+index 970e14094c80..93179c953e10 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-camera.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu-camera.dtsi
+@@ -7,8 +7,6 @@
+  */
+ 
+ / {
+-	model = "Xiaomi Pad 5 (nabu) with cameras";
+-
+ 	camera_vdig_1p2: camera-vdig-regulator {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "camera_vdig_1p2";

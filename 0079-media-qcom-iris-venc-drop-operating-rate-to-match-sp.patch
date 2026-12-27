@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 10:55:47 +0530
+Subject: [PATCH] media: qcom: iris: venc: drop operating rate to match spec
+
+Port Neil Armstrong's V4L2 stateful encoder S_PARM fix from nabu-ack
+(7911d81cb2c8): remove inst->operating_rate and max_operating_rate so
+VIDIOC_S_PARM sets inst->frame_rate directly on the OUTPUT queue as
+required by FFmpeg and GStreamer.
+
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ .../media/platform/qcom/iris/iris_instance.h  |  2 -
+ .../platform/qcom/iris/iris_platform_common.h |  1 -
+ .../platform/qcom/iris/iris_platform_milos.h  |  1 -
+ .../qcom/iris/iris_platform_qcs8300.h         |  1 -
+ .../platform/qcom/iris/iris_platform_sm8550.h |  1 -
+ .../platform/qcom/iris/iris_platform_vpu2.c   |  1 -
+ drivers/media/platform/qcom/iris/iris_utils.c |  8 ++-
+ drivers/media/platform/qcom/iris/iris_venc.c  | 53 ++++++-------------
+ 8 files changed, 18 insertions(+), 50 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_instance.h b/drivers/media/platform/qcom/iris/iris_instance.h
+index 8210b0824c3b..4010c5233901 100644
+--- a/drivers/media/platform/qcom/iris/iris_instance.h
++++ b/drivers/media/platform/qcom/iris/iris_instance.h
+@@ -76,7 +76,6 @@ enum iris_fmt_type_cap {
+  * @last_buf_ns: start time of received input buffer for current one second FPS window
+  * @frame_counter: input buffer counter for current one second FPS window
+  * @frame_rate: frame rate of current instance
+- * @operating_rate: operating rate of current instance
+  * @hfi_rc_type: rate control type
+  * @enc_raw_width: source image width for encoder instance
+  * @enc_raw_height: source image height for encoder instance
+@@ -133,7 +132,6 @@ struct iris_inst {
+ 	u64				last_buf_ns;
+ 	u32				frame_counter;
+ 	u32				frame_rate;
+-	u32				operating_rate;
+ 	u32				hfi_rc_type;
+ 	u32				enc_raw_width;
+ 	u32				enc_raw_height;
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_common.h b/drivers/media/platform/qcom/iris/iris_platform_common.h
+index dc3f5bebb4b8..cac2e340b2f4 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_common.h
++++ b/drivers/media/platform/qcom/iris/iris_platform_common.h
+@@ -104,7 +104,6 @@ struct platform_inst_caps {
+ 	u32 mb_cycles_fw;
+ 	u32 mb_cycles_fw_vpp;
+ 	u32 max_frame_rate;
+-	u32 max_operating_rate;
+ };
+ 
+ enum platform_inst_fw_cap_type {
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_milos.h b/drivers/media/platform/qcom/iris/iris_platform_milos.h
+index 8a45a4aa9e86..e92dac972389 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_milos.h
++++ b/drivers/media/platform/qcom/iris/iris_platform_milos.h
+@@ -21,7 +21,6 @@ static struct platform_inst_caps platform_inst_cap_milos = {
+ 	.mb_cycles_vsp = 25,
+ 	.mb_cycles_vpp = 200,
+ 	.max_frame_rate = MILOS_MAXIMUM_FPS,
+-	.max_operating_rate = MILOS_MAXIMUM_FPS,
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_qcs8300.h b/drivers/media/platform/qcom/iris/iris_platform_qcs8300.h
+index 3cfecae80d1e..5cab6df0115c 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_qcs8300.h
++++ b/drivers/media/platform/qcom/iris/iris_platform_qcs8300.h
+@@ -16,7 +16,6 @@ static struct platform_inst_caps platform_inst_cap_qcs8300 = {
+ 	.mb_cycles_fw = 326389,
+ 	.mb_cycles_fw_vpp = 44156,
+ 	.max_frame_rate = MAXIMUM_FPS,
+-	.max_operating_rate = MAXIMUM_FPS,
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_sm8550.h b/drivers/media/platform/qcom/iris/iris_platform_sm8550.h
+index 3c9dae995bb2..46fed17b611e 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_sm8550.h
++++ b/drivers/media/platform/qcom/iris/iris_platform_sm8550.h
+@@ -24,7 +24,6 @@ static struct platform_inst_caps platform_inst_cap_sm8550 = {
+ 	.mb_cycles_fw = 489583,
+ 	.mb_cycles_fw_vpp = 66234,
+ 	.max_frame_rate = MAXIMUM_FPS,
+-	.max_operating_rate = MAXIMUM_FPS,
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_vpu2.c b/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
+index d342c1dd3e02..f5b6808b98bd 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
++++ b/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
+@@ -51,7 +51,6 @@ static struct platform_inst_caps platform_inst_cap_vpu2 = {
+ 	.mb_cycles_vsp = 25,
+ 	.mb_cycles_vpp = 200,
+ 	.max_frame_rate = MAXIMUM_FPS,
+-	.max_operating_rate = MAXIMUM_FPS,
+ };
+ 
+ static const struct icc_info iris_icc_info_vpu2[] = {
+diff --git a/drivers/media/platform/qcom/iris/iris_utils.c b/drivers/media/platform/qcom/iris/iris_utils.c
+index 1096cc4b01c3..6384b4a438b6 100644
+--- a/drivers/media/platform/qcom/iris/iris_utils.c
++++ b/drivers/media/platform/qcom/iris/iris_utils.c
+@@ -128,13 +128,11 @@ int iris_check_core_mbps(struct iris_inst *inst)
+ {
+ 	struct iris_core *core = inst->core;
+ 	struct iris_inst *instance;
+-	u32 total_mbps = 0, fps = 0;
++	u32 total_mbps = 0;
+ 
+ 	mutex_lock(&core->lock);
+-	list_for_each_entry(instance, &core->instances, list) {
+-		fps = max(instance->frame_rate, instance->operating_rate);
+-		total_mbps += iris_get_mbpf(instance) * fps;
+-	}
++	list_for_each_entry(instance, &core->instances, list)
++		total_mbps += iris_get_mbpf(instance) * instance->frame_rate;
+ 	mutex_unlock(&core->lock);
+ 
+ 	if (total_mbps > core->iris_platform_data->max_core_mbps)
+diff --git a/drivers/media/platform/qcom/iris/iris_venc.c b/drivers/media/platform/qcom/iris/iris_venc.c
+index a945992f63aa..70ff9d3597f4 100644
+--- a/drivers/media/platform/qcom/iris/iris_venc.c
++++ b/drivers/media/platform/qcom/iris/iris_venc.c
+@@ -65,7 +65,6 @@ int iris_venc_inst_init(struct iris_inst *inst)
+ 	inst->crop.width = DEFAULT_WIDTH;
+ 	inst->crop.height = DEFAULT_HEIGHT;
+ 
+-	inst->operating_rate = DEFAULT_FPS;
+ 	inst->frame_rate = DEFAULT_FPS;
+ 
+ 	inst->enc_raw_width = DEFAULT_WIDTH;
+@@ -379,24 +378,17 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
+ {
+ 	struct platform_inst_caps *caps = inst->core->iris_platform_data->inst_caps;
+ 	struct vb2_queue *src_q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
+-	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+ 	struct v4l2_fract *timeperframe = NULL;
+ 	u32 default_rate = DEFAULT_FPS;
+-	bool is_frame_rate = false;
+-	u32 fps, max_rate;
++	u32 fps;
+ 
+ 	int ret = 0;
+ 
+-	if (s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+-		timeperframe = &s_parm->parm.output.timeperframe;
+-		max_rate = caps->max_operating_rate;
+-		s_parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+-	} else {
+-		timeperframe = &s_parm->parm.capture.timeperframe;
+-		is_frame_rate = true;
+-		max_rate = caps->max_frame_rate;
+-		s_parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+-	}
++	if (s_parm->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++		return -EINVAL;
++
++	timeperframe = &s_parm->parm.output.timeperframe;
++	s_parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+ 
+ 	if (!timeperframe->denominator || !timeperframe->numerator) {
+ 		if (!timeperframe->numerator)
+@@ -409,18 +401,14 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
+ 	if (!fps)
+ 		return -EINVAL;
+ 
+-	if (fps > max_rate) {
++	if (fps > caps->max_frame_rate) {
+ 		ret = -ENOMEM;
+ 		goto reset_rate;
+ 	}
+ 
+-	if (is_frame_rate)
+-		inst->frame_rate = fps;
+-	else
+-		inst->operating_rate = fps;
++	inst->frame_rate = fps;
+ 
+-	if ((s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && vb2_is_streaming(src_q)) ||
+-	    (s_parm->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && vb2_is_streaming(dst_q))) {
++	if (vb2_is_streaming(src_q)) {
+ 		ret = iris_check_core_mbpf(inst);
+ 		if (ret)
+ 			goto reset_rate;
+@@ -432,12 +420,8 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
+ 	return 0;
+ 
+ reset_rate:
+-	if (ret) {
+-		if (is_frame_rate)
+-			inst->frame_rate = default_rate;
+-		else
+-			inst->operating_rate = default_rate;
+-	}
++	if (ret)
++		inst->frame_rate = default_rate;
+ 
+ 	return ret;
+ }
+@@ -446,17 +430,10 @@ int iris_venc_g_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
+ {
+ 	struct v4l2_fract *timeperframe = NULL;
+ 
+-	if (s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+-		timeperframe = &s_parm->parm.output.timeperframe;
+-		timeperframe->numerator = 1;
+-		timeperframe->denominator = inst->operating_rate;
+-		s_parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+-	} else {
+-		timeperframe = &s_parm->parm.capture.timeperframe;
+-		timeperframe->numerator = 1;
+-		timeperframe->denominator = inst->frame_rate;
+-		s_parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+-	}
++	timeperframe = &s_parm->parm.output.timeperframe;
++	timeperframe->numerator = 1;
++	timeperframe->denominator = inst->frame_rate;
++	s_parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+ 
+ 	return 0;
+ }

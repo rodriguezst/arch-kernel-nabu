@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 08:07:11 +0530
+Subject: [PATCH] media: iris: vb2: propagate session open errors
+
+Preserve the real session_open() error code instead of collapsing it to -EINVAL.
+
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ drivers/media/platform/qcom/iris/iris_vb2.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index 7ce32311b358..3fa406f4df76 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -163,8 +163,7 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
+ 
+ 		ret = inst->hfi_session_ops->session_open(inst);
+ 		if (ret) {
+-			ret = -EINVAL;
+-			dev_err(core->dev, "session open failed\n");
++			dev_err(core->dev, "session open failed: %d\n", ret);
+ 			goto unlock;
+ 		}
+ 

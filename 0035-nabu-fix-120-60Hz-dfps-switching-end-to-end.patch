@@ -1,0 +1,1957 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LilFishyChan <xiaomeng200404@gmail.com>
+Date: Tue, 3 Nov 2026 16:42:22 +0800
+Subject: [PATCH] nabu: fix 120<->60Hz dfps switching end to end
+
+Bring the runtime refresh-rate switch in line with the vendor kernel:
+
+- dsi_host: keep VACTIVE pinned to the base porch layout during dfps
+  (it used to drift 172 -> 2930 at 60Hz), flush the shadow timing with
+  DSI_TIMING_FLUSH (0x1E4), and arm TIMING_DB_MODE on both links.
+- dsi_manager: send the touch sync-pen between the kickoff and the DSI
+  latch (vendor order: kickoff -> pen -> DB=0).  Sending it after DB=0
+  made the DDIC process one frame with the old internal state, which was
+  the last visible artefact (a repeated frame on 60 -> 120).
+- dpu: reprogram the interface timing from the cached mode, mark only
+  the INTF flush (no private trigger), and expose the real-time line
+  counter so the command release lands inside the vertical front porch.
+- panel: split the sync-pen DCS transfers (ff 2a / 23 0c|0d, then
+  ff 10), use LP mode for the touch page, and apply 0x53 = 0x2C after
+  panel-on like the vendor dimming sequence.
+- backlight: program the KTZ8866 like the vendor driver - OVP 26.4 V +
+  exponential mapping (0x02 = 0x33), 23 mA full scale (0x15 = 0xB1) and
+  the 2048-entry vendor brightness curve.
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   |  46 ++
+ .../gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h  |   7 +
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  |  68 ++
+ drivers/gpu/drm/msm/dsi/dsi.h                 |   8 +
+ drivers/gpu/drm/msm/dsi/dsi_host.c            | 708 +++++++++++++++++-
+ drivers/gpu/drm/msm/dsi/dsi_manager.c         | 235 ++++++
+ drivers/gpu/drm/msm/msm_atomic.c              |  50 ++
+ drivers/gpu/drm/msm/msm_kms.h                 |  55 ++
+ drivers/gpu/drm/panel/panel-novatek-nt36523.c | 129 ++++
+ drivers/video/backlight/ktz8866.c             | 156 +++-
+ 10 files changed, 1437 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 0a6be69a3e83..0b2fae39dffd 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -2942,3 +2942,49 @@ void dpu_encoder_phys_init(struct dpu_encoder_phys *phys_enc,
+ 
+ 	init_waitqueue_head(&phys_enc->pending_kickoff_wq);
+ }
++
++/*
++ * dfps: the DSI path calls this after reprogramming its own timing. The DPU
++ * INTF is what generates the vsync that paces the pipeline, so the refresh
++ * rate only really changes once both sides move together.
++ */
++/* encoder currently driving a dfps switch, used for the line counter */
++static struct dpu_encoder_virt *dfps_enc;
++
++int msm_dpu_dfps_line_count(void)
++{
++	struct dpu_encoder_phys *phys;
++
++	if (!dfps_enc || !dfps_enc->cur_master)
++		return -1;
++
++	phys = dfps_enc->cur_master;
++	if (!phys->ops.get_line_count)
++		return -1;
++
++	return phys->ops.get_line_count(phys);
++}
++
++static void dpu_encoder_virt_dfps_set(struct drm_encoder *enc, u32 fps)
++{
++	struct dpu_encoder_virt *dpu_enc;
++	unsigned int i;
++
++	if (!enc)
++		return;
++
++	dpu_enc = to_dpu_encoder_virt(enc);
++	dfps_enc = dpu_enc;
++	if (!dpu_enc->num_phys_encs)
++		return;
++
++	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
++
++		if (phys && phys->ops.dfps_update)
++			phys->ops.dfps_update(phys, fps);
++	}
++}
++
++void (*msm_dfps_dpu_hook)(struct drm_encoder *enc, u32 fps) =
++	dpu_encoder_virt_dfps_set;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+index 61b22d949454..969adb994786 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -118,6 +118,8 @@ struct dpu_encoder_phys_ops {
+ 	void (*cleanup_wb_job)(struct dpu_encoder_phys *phys_enc,
+ 			struct drm_writeback_job *job);
+ 	bool (*is_valid_for_commit)(struct dpu_encoder_phys *phys_enc);
++	/* dfps: reprogram the interface timing for a new refresh rate */
++	void (*dfps_update)(struct dpu_encoder_phys *phys_enc, u32 fps);
+ };
+ 
+ /**
+@@ -198,6 +200,11 @@ struct dpu_encoder_phys {
+ 	wait_queue_head_t pending_kickoff_wq;
+ 	unsigned int irq[INTR_IDX_MAX];
+ 	bool has_intf_te;
++
++	/* dfps: baseline timing every refresh-rate request is derived from */
++	u32 dfps_base_fps;
++	u32 dfps_base_vtotal;
++	u32 dfps_cur_fps;
+ };
+ 
+ static inline int dpu_encoder_phys_inc_pending(struct dpu_encoder_phys *phys)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 2ac517db50fc..169e3eb74b06 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -298,6 +298,22 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
+ 
+ 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
+ 
++	/*
++	 * dfps: the extra blanking goes into VFP instead of changing the
++	 * pixel clock, so the INTF vsync period (and with it the frame rate the
++	 * whole pipeline runs at) follows whatever the DSI side was asked for.
++	 */
++	if (phys_enc->dfps_base_fps &&
++	    phys_enc->dfps_cur_fps != phys_enc->dfps_base_fps) {
++		u32 dfps_vtotal;
++
++		dfps_vtotal = DIV_ROUND_CLOSEST_ULL(
++			(u64)phys_enc->dfps_base_vtotal *
++			phys_enc->dfps_base_fps, phys_enc->dfps_cur_fps);
++		timing_params.v_front_porch +=
++			dfps_vtotal - phys_enc->dfps_base_vtotal;
++	}
++
+ 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
+ 	DPU_DEBUG_VIDENC(phys_enc, "fmt_fourcc 0x%X\n", fmt_fourcc);
+ 
+@@ -443,6 +459,57 @@ static int dpu_encoder_phys_vid_control_vblank_irq(
+ 	return ret;
+ }
+ 
++/*
++ * dpu_encoder_phys_vid_dfps_update() - change the interface refresh rate
++ * @phys_enc: physical encoder
++ * @fps:      requested refresh rate
++ *
++ * Only the INTF timing has to move: the pixel clock stays put, the extra
++ * blanking goes into VFP, and the register writes land in the CTL
++ * double-buffer so they take effect on the next flush instead of tearing
++ * the frame that is currently being scanned out.
++ */
++static void dpu_encoder_phys_vid_dfps_update(
++		struct dpu_encoder_phys *phys_enc, u32 fps)
++{
++	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
++	unsigned long lock_flags;
++
++	if (!phys_enc->hw_intf || phys_enc->intf_mode != INTF_MODE_VIDEO)
++		return;
++
++	if (!phys_enc->dfps_base_fps) {
++		phys_enc->dfps_base_fps =
++			drm_mode_vrefresh(&phys_enc->cached_mode);
++		phys_enc->dfps_base_vtotal = phys_enc->cached_mode.vtotal;
++		phys_enc->dfps_cur_fps = phys_enc->dfps_base_fps;
++	}
++
++	if (!fps || fps == phys_enc->dfps_cur_fps)
++		return;
++
++	phys_enc->dfps_cur_fps = fps;
++
++	/* reprograms the INTF timing registers with the new VFP */
++	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
++
++	/*
++	 * Only mark the interface as needing a flush; do NOT trigger it here.
++	 * The private trigger pushed the new INTF timing out on its own, one
++	 * frame ahead of the plane flip in the same commit - that mismatch is
++	 * the last visible artefact (a repeated frame going 60 -> 120).  The
++	 * kickoff in msm_atomic flush_commit() will flush it together with the
++	 * planes, which is what the vendor path does as well.
++	 */
++	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
++	if (ctl && ctl->ops.update_pending_flush_intf)
++		ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
++	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
++
++	DPU_DEBUG_VIDENC(phys_enc, "dfps intf%u -> %u Hz\n",
++			 phys_enc->hw_intf->idx - INTF_0, fps);
++}
++
+ static void dpu_encoder_phys_vid_enable(struct dpu_encoder_phys *phys_enc)
+ {
+ 	struct dpu_hw_ctl *ctl;
+@@ -752,6 +819,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
+ 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
+ 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
+ 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
++	ops->dfps_update = dpu_encoder_phys_vid_dfps_update;
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.h b/drivers/gpu/drm/msm/dsi/dsi.h
+index 93c028a122f3..9bcfdc844c1e 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -45,6 +45,9 @@ struct msm_dsi {
+ 	bool phy_enabled;
+ 
+ 	int id;
++
++	/* encoder this DSI feeds; needed by the dfps path to reach the DPU */
++	struct drm_encoder *encoder;
+ };
+ 
+ /* dsi manager */
+@@ -70,6 +73,11 @@ void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,
+ 					u32 dma_base, u32 len);
+ int msm_dsi_host_enable(struct mipi_dsi_host *host);
+ int msm_dsi_host_disable(struct mipi_dsi_host *host);
++int msm_dsi_host_dfps_update(struct mipi_dsi_host *host, u32 new_fps,
++			     bool is_bonded_dsi, bool commit);
++void msm_dsi_host_dfps_latch(struct mipi_dsi_host *host);
++void msm_dsi_host_wait_vfp(struct mipi_dsi_host *host);
++u32 msm_dsi_host_dfps_get_fps(struct mipi_dsi_host *host);
+ void msm_dsi_host_enable_irq(struct mipi_dsi_host *host);
+ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host);
+ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index d92659d80f17..f8a7cd28be6d 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -25,6 +25,21 @@
+ 
+ #include "dsi.h"
+ #include "dsi.xml.h"
++
++/*
++ * hw 2.2+ private register: DSI_DMA_SCHEDULE_CTRL. BIT(28) arms per-line DMA
++ * scheduling and the low 16 bits carry the scan line at which the DMA should
++ * be released. The vendor driver uses it to send commands inside VFP instead
++ * of in the middle of the active scan; the generated register table does not
++ * describe it, so it is defined here.
++ */
++/*
++ * DSI_DMA_SCHEDULE_CTRL lives at 0x100 from the physical controller base.
++ * ctrl_base is shifted by cfg->io_offset (DSI_6G_REG_SHIFT = 4), so the
++ * offset used here must be 0x100 - 4; otherwise every schedule write lands
++ * on 0x104 while the real schedule register at 0x100 stays zero.
++ */
++#define REG_DSI_DMA_SCHEDULE_CTRL			0x000000fc
+ #include "sfpb.xml.h"
+ #include "dsi_cfg.h"
+ #include "msm_dsc_helper.h"
+@@ -99,6 +114,13 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
+ 		DSI_CLK_CTRL_BYTECLK_ON | DSI_CLK_CTRL_ESCCLK_ON | \
+ 		DSI_CLK_CTRL_FORCE_ON_DYN_AHBM_HCLK)
+ 
++/*
++ * Diagnostic knob for the VFP line at which a scheduled batch is released.
++ * The computed value is VBP + VSA + VACTIVE + 1; this offset lets us sweep
++ * the line at runtime instead of rebuilding for every candidate.
++ */
++
++
+ struct msm_dsi_host {
+ 	struct mipi_dsi_host base;
+ 
+@@ -114,6 +136,33 @@ struct msm_dsi_host {
+ 	int num_bus_clks;
+ 	struct clk_bulk_data bus_clks[DSI_BUS_CLK_MAX];
+ 
++	/* set while sending a command that must not wait for a frame boundary */
++	bool skip_video_wait;
++
++	/* set while a batch is armed but must be fired by the caller */
++	bool defer_fire;
++
++	/*
++	 * Set when a batch is armed and waiting for the frame boundary.  The
++	 * VIDEO_DONE interrupt fires the DMA straight from the ISR, which is
++	 * the mainline equivalent of the vendor's vsync-triggered
++	 * DSI_CTRL_CMD_DEFER_TRIGGER path: waiting for a completion and then
++	 * triggering from the woken thread costs tens of microseconds and at
++	 * 120Hz the VFP is only ~96us.
++	 */
++	bool pending_fire;
++
++	/* slave link to trigger together with this one from the ISR */
++	struct msm_dsi_host *pending_slave;
++
++	/*
++	 * Non-zero while a batch must be released by the controller at a
++	 * specific scan line (the vendor's DSI_DMA_SCHEDULE_CTRL, 0x100).
++	 * line_no counts from the start of the frame: VBP + VSA + VACTIVE + 1,
++	 * i.e. the first line of the vertical front porch.
++	 */
++	u32 dma_sched_line;
++
+ 	struct clk *byte_clk;
+ 	struct clk *esc_clk;
+ 	struct clk *pixel_clk;
+@@ -187,6 +236,13 @@ struct msm_dsi_host {
+ 	bool power_on;
+ 	bool enabled;
+ 	int irq;
++
++	/* dfps: baseline timing that every request is computed from */
++	u32 dfps_base_fps;
++	u32 dfps_base_vtotal;
++	u32 dfps_base_vsync_start;
++	u32 dfps_base_vsync_end;
++	u32 dfps_cur_fps;
+ };
+ 
+ static inline u32 dsi_read(struct msm_dsi_host *msm_host, u32 reg)
+@@ -748,6 +804,21 @@ static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
+ 	spin_lock_irqsave(&msm_host->intr_lock, flags);
+ 	intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+ 
++	/*
++	 * REG_DSI_INTR_CTRL serves two purposes: reads return the pending
++	 * status bits, writes set the enable bits, and the status bit of an
++	 * interrupt sits exactly one bit below its enable counterpart
++	 * (VIDEO_DONE = BIT(16) vs MASK_VIDEO_DONE = BIT(17), and so on).
++	 * Writing the value read straight back therefore hands the hardware
++	 * the pending status bits as well, which clears them as a side
++	 * effect. That is what made DSI_IRQ_VIDEO_DONE never reach
++	 * dsi_host_irq(), so dsi_wait4video_done() always burned its full
++	 * 70 ms timeout and commands were pushed out at unsafe moments.
++	 * Strip the status bits before touching the enable bits.
++	 */
++	intr &= ~(DSI_IRQ_CMD_DMA_DONE | DSI_IRQ_CMD_MDP_DONE |
++		  DSI_IRQ_VIDEO_DONE | DSI_IRQ_BTA_DONE | DSI_IRQ_ERROR);
++
+ 	if (enable)
+ 		intr |= mask;
+ 	else
+@@ -797,7 +868,16 @@ dsi_get_cmd_fmt(const enum mipi_dsi_pixel_format mipi_fmt)
+ 
+ static void dsi_ctrl_disable(struct msm_dsi_host *msm_host)
+ {
+-	dsi_write(msm_host, REG_DSI_CTRL, 0);
++	u32 ctrl = dsi_read(msm_host, REG_DSI_CTRL);
++
++	/*
++	 * Only drop the engine enables.  Writing the whole register to 0 also
++	 * clears CLK_EN/lanes, and on this controller those only come back once
++	 * the PHY clock domain is up - power_on() then cannot restore them and
++	 * every following command times out with -110.
++	 */
++	ctrl &= ~(DSI_CTRL_ENABLE | DSI_CTRL_VID_MODE_EN | DSI_CTRL_CMD_MODE_EN);
++	dsi_write(msm_host, REG_DSI_CTRL, ctrl);
+ }
+ 
+ static bool msm_dsi_host_version_geq(struct msm_dsi_host *msm_host,
+@@ -885,9 +965,15 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 	data |= DSI_TRIG_CTRL_MDP_TRIGGER(TRIGGER_NONE);
+ 	data |= DSI_TRIG_CTRL_DMA_TRIGGER(TRIGGER_SW);
+ 	data |= DSI_TRIG_CTRL_STREAM(msm_host->channel);
+-	if ((cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) &&
+-		(cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V1_2))
+-		data |= DSI_TRIG_CTRL_BLOCK_DMA_WITHIN_FRAME;
++	/*
++	 * Do NOT set DSI_TRIG_CTRL_BLOCK_DMA_WITHIN_FRAME.  mainline sets it for
++	 * 6G v1.2+, but the vendor driver never does, and its meaning is "hold
++	 * the DMA until the MDP goes idle" - not "until the frame boundary".
++	 * With it set, a command sent at VFP start is held until the MDP is
++	 * idle again, which lands it inside the active scan and whites the
++	 * panel.  Measured: TRIG_CTRL read 0x80001004 (bit12=1) while chasing
++	 * exactly that symptom.
++	 */
+ 	dsi_write(msm_host, REG_DSI_TRIG_CTRL, data);
+ 
+ 	data = DSI_CLKOUT_TIMING_CTRL_T_CLK_POST(phy_shared_timings->clk_post) |
+@@ -999,17 +1085,58 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ 	u32 hs_start = 0, vs_start = 0; /* take sync start as 0 */
+ 	u32 h_total = mode->htotal;
+ 	u32 v_total = mode->vtotal;
++	u32 vsync_start = mode->vsync_start;
++	u32 vsync_end = mode->vsync_end;
+ 	u32 hs_end = mode->hsync_end - mode->hsync_start;
+-	u32 vs_end = mode->vsync_end - mode->vsync_start;
++	u32 vs_end;
+ 	u32 ha_start = h_total - mode->hsync_start;
+ 	u32 ha_end = ha_start + mode->hdisplay;
+-	u32 va_start = v_total - mode->vsync_start;
+-	u32 va_end = va_start + mode->vdisplay;
++	u32 va_start, va_end;
+ 	u32 hdisplay = mode->hdisplay;
+ 	u32 wc;
+ 	int ret;
+ 	bool wide_bus_enabled = msm_dsi_host_is_wide_bus_enabled(&msm_host->base);
+ 
++	/*
++	 * dfps stretches VFP instead of touching the pixel clock, so the
++	 * vertical timing can differ from what the DRM mode describes. Apply
++	 * that delta here too: otherwise every atomic commit (cursor blink,
++	 * any frame update) re-runs this function with the untouched mode and
++	 * silently restores the base refresh rate.
++	 */
++	if (msm_host->dfps_base_fps &&
++	    msm_host->dfps_cur_fps != msm_host->dfps_base_fps) {
++		u32 dfps_vtotal;
++
++		dfps_vtotal = DIV_ROUND_CLOSEST_ULL(
++			(u64)msm_host->dfps_base_vtotal *
++			msm_host->dfps_base_fps, msm_host->dfps_cur_fps);
++		v_total = dfps_vtotal;
++		/*
++		 * Keep vsync where it is: the extra blanking belongs entirely in
++		 * the vertical front porch. Pushing vsync back instead grows
++		 * VBP, which is not what "immediate porch mode VFP" means and
++		 * makes the panel re-sync visibly (a flash on every switch).
++		 * Vendor only ever touches v_front_porch here.
++		 */
++	}
++
++	vs_end = vsync_end - vsync_start;
++
++	/*
++	 * While a dfps switch is active only vtotal moves.  Deriving va_start
++	 * from vtotal - vsync_start would drag the active window down by the
++	 * added blanking (60Hz: 172 -> 2930), making the controller scan a
++	 * different part of the frame than the DPU - the panel then repeats
++	 * the image on the way back to 120Hz.  Vendor keeps the active window
++	 * fixed and puts the whole delta in VFP, so use the base mode here.
++	 */
++	if (msm_host->dfps_cur_fps && msm_host->dfps_base_vtotal)
++		va_start = msm_host->dfps_base_vtotal - msm_host->dfps_base_vsync_start;
++	else
++		va_start = v_total - vsync_start;
++	va_end = va_start + mode->vdisplay;
++
+ 	DBG("");
+ 
+ 	/*
+@@ -1202,6 +1329,15 @@ static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
+ 	u32 ret = 0;
+ 	struct device *dev = &msm_host->pdev->dev;
+ 
++	/*
++	 * Clear a stale pending VIDEO_DONE before unmasking it: the status bit
++	 * lives one bit below the enable bit in the same register, and a
++	 * leftover pending bit fires the ISR immediately, releasing the DMA at
++	 * an arbitrary scan line (vendor clears first, dsi_ctrl.c:1051).
++	 */
++	dsi_write(msm_host, REG_DSI_INTR_CTRL,
++		  dsi_read(msm_host, REG_DSI_INTR_CTRL) |
++		  DSI_IRQ_VIDEO_DONE | DSI_IRQ_MASK_VIDEO_DONE);
+ 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 1);
+ 
+ 	reinit_completion(&msm_host->video_comp);
+@@ -1212,7 +1348,12 @@ static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
+ 	if (ret == 0)
+ 		DRM_DEV_ERROR(dev, "wait for video done timed out\n");
+ 
+-	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 0);
++	/*
++	 * Mask intentionally left enabled: reprogramming INT_CTRL here costs
++	 * two register read-modify-writes between the vblank interrupt and the
++	 * DMA trigger, and at 120Hz the entire VFP is only ~96us.  The caller
++	 * clears it right after the trigger.
++	 */
+ }
+ 
+ static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
+@@ -1234,8 +1375,15 @@ static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
+ 
+ 	if (msm_host->power_on && msm_host->enabled) {
+ 		dsi_wait4video_done(msm_host);
+-		/* delay 4 ms to skip BLLP */
+-		usleep_range(2000, 4000);
++		/*
++		 * Do NOT sleep here.  The original 2-4ms delay exists to skip
++		 * the BLLP of command mode, but in video mode VIDEO_DONE is the
++		 * start of VFP and VFP lasts only ~96us at 120Hz / ~600us at
++		 * 60Hz.  Sleeping 2-4ms lands the page-0x2A write straight in
++		 * the active scan, which is exactly the white/garbled panel
++		 * observed.  Measured: the timeout error never fires, so the
++		 * interrupt does arrive - the sleep was the only problem.
++		 */
+ 	}
+ }
+ 
+@@ -1323,9 +1471,18 @@ void dsi_tx_buf_put_6g(struct msm_dsi_host *msm_host)
+ 
+ /*
+  * prepare cmd buffer to be txed
++ *
++ * @offset: write position inside the tx buffer (0 for a single command)
++ * @last:   mark this packet as the last one; the controller triggers the
++ *          DMA transfer when it reaches a packet flagged with BIT(7), so a
++ *          batch of commands is queued with offset/last and released by a
++ *          single dsi_cmd_dma_tx() call - the vendor's DEFER_TRIGGER
++ *          behaviour, where several DCS commands go out inside one BLLP
++ *          window instead of one scan-interrupting burst each.
+  */
+ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
+-			   const struct mipi_dsi_msg *msg)
++			   const struct mipi_dsi_msg *msg,
++			   u32 offset, bool last)
+ {
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+ 	struct mipi_dsi_packet packet;
+@@ -1340,7 +1497,7 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
+ 	}
+ 	len = (packet.size + 3) & (~0x3);
+ 
+-	if (len > msm_host->tx_size) {
++	if (offset + len > msm_host->tx_size) {
+ 		pr_err("%s: packet size is too big\n", __func__);
+ 		return -EINVAL;
+ 	}
+@@ -1352,11 +1509,13 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
+ 		return ret;
+ 	}
+ 
++	data += offset;
++
+ 	/* MSM specific command format in memory */
+ 	data[0] = packet.header[1];
+ 	data[1] = packet.header[2];
+ 	data[2] = packet.header[0];
+-	data[3] = BIT(7); /* Last packet */
++	data[3] = last ? BIT(7) : 0; /* Last packet */
+ 	if (mipi_dsi_packet_format_is_long(msg->type))
+ 		data[3] |= BIT(6);
+ 	if (msg->rx_buf && msg->rx_len)
+@@ -1373,6 +1532,11 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
+ 	if (cfg_hnd->ops->tx_buf_put)
+ 		cfg_hnd->ops->tx_buf_put(msm_host);
+ 
++	if (msm_host->dma_sched_line)
++		dev_dbg(&msm_host->pdev->dev, "diag: dma_add id=%d off=%u len=%u last=%d hdr=%02x %02x %02x %02x\n",
++			 msm_host->id, offset, len, last,
++			 data[0], data[1], data[2], data[3]);
++
+ 	return len;
+ }
+ 
+@@ -1441,12 +1605,15 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
+ 	return 0;
+ }
+ 
+-static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
++static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len,
++			  bool own_trigger)
+ {
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+ 	int ret;
+ 	uint64_t dma_base;
+ 	bool triggered;
++	u32 saved_trig = 0;
++	bool restore_trig = false;
+ 
+ 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
+ 	if (ret) {
+@@ -1456,11 +1623,53 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+ 
+ 	reinit_completion(&msm_host->dma_comp);
+ 
+-	dsi_wait4video_eng_busy(msm_host);
++	/*
++	 * BLOCK_DMA_WITHIN_FRAME (TRIG_CTRL BIT12) makes the controller hold
++	 * the DMA until the MDP goes idle.  That is not the VFP boundary, and
++	 * combined with the 0x100 line schedule the two gates fight for the
++	 * trigger point, so the page-0x2A write still lands mid-scan.  The
++	 * vendor driver never sets this bit; clear it for the duration of a
++	 * scheduled transfer and restore it afterwards.
++	 */
++	if (msm_host->dma_sched_line) {
++		saved_trig = dsi_read(msm_host, REG_DSI_TRIG_CTRL);
++		dsi_write(msm_host, REG_DSI_TRIG_CTRL,
++			  saved_trig & ~DSI_TRIG_CTRL_BLOCK_DMA_WITHIN_FRAME);
++		wmb();
++		restore_trig = true;
++	}
++
++	/*
++	 * The DMA schedule register (0x100) is armed by cmd_xfer_commit(),
++	 * which every trigger path goes through, so there is exactly one write
++	 * per controller.  Here we only decide whether the software wait is
++	 * needed: a scheduled release already lands in the VFP, so waiting for
++	 * a video-done boundary on top of it is pointless.
++	 */
++	if (!msm_host->dma_sched_line && !msm_host->skip_video_wait &&
++	    !msm_host->defer_fire)
++		dsi_wait4video_eng_busy(msm_host);
+ 
+-	triggered = msm_dsi_manager_cmd_xfer_trigger(
++	if (own_trigger) {
++		/*
++		 * Each link of a bonded pair has its own command buffer, so the
++		 * batch path triggers the controllers itself instead of letting
++		 * msm_dsi_manager_cmd_xfer_trigger() push the master's dma_base
++		 * into the slave (which would make the slave read the wrong
++		 * buffer).
++		 */
++		dev_dbg(&msm_host->pdev->dev, "diag: dma_tx id=%d base=0x%llx len=%d sched=%u trig_before=0x%08x\n",
++			 msm_host->id, (unsigned long long)dma_base, len,
++			 msm_host->dma_sched_line,
++			 dsi_read(msm_host, REG_DSI_TRIG_CTRL));
++		msm_dsi_host_cmd_xfer_commit(&msm_host->base, dma_base, len);
++		triggered = !msm_host->defer_fire;
++	} else {
++		triggered = msm_dsi_manager_cmd_xfer_trigger(
+ 						msm_host->id, dma_base, len);
++	}
+ 	if (triggered) {
++		dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 0);
+ 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
+ 					msecs_to_jiffies(200));
+ 		DBG("ret=%d", ret);
+@@ -1472,6 +1681,11 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+ 		ret = len;
+ 	}
+ 
++	if (restore_trig) {
++		dsi_write(msm_host, REG_DSI_TRIG_CTRL, saved_trig);
++		wmb();
++	}
++
+ 	return ret;
+ }
+ 
+@@ -1531,7 +1745,7 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
+ 	int bllp_len = msm_host->mode->hdisplay *
+ 			mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8;
+ 
+-	len = dsi_cmd_dma_add(msm_host, msg);
++	len = dsi_cmd_dma_add(msm_host, msg, 0, true);
+ 	if (len < 0) {
+ 		pr_err("%s: failed to add cmd type = 0x%x\n",
+ 			__func__,  msg->type);
+@@ -1554,7 +1768,7 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
+ 		return -EINVAL;
+ 	}
+ 
+-	ret = dsi_cmd_dma_tx(msm_host, len);
++	ret = dsi_cmd_dma_tx(msm_host, len, false);
+ 	if (ret < 0) {
+ 		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, len=%d, ret=%d\n",
+ 			__func__, msg->type, (*(u8 *)(msg->tx_buf)), len, ret);
+@@ -1568,6 +1782,220 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
+ 	return len;
+ }
+ 
++/*
++ * msm_dsi_host_send_cmd_batch() - send several DCS commands with one trigger
++ * @host:  DSI host
++ * @msgs:  command array
++ * @count: number of commands
++ *
++ * Queues every command into the tx buffer with only the last packet flagged,
++ * so the controller sees one DMA transfer and releases the whole sequence
++ * inside a single BLLP window. This is the vendor's DEFER_TRIGGER behaviour;
++ * triggering each command separately interrupts the video scan once per
++ * command, which is what leaves the panel on a half-switched register page.
++ */
++/*
++ * Vendor equivalent of dsi_panel_tx_cmd_set() on a bonded panel: prepare once,
++ * then push every command as its own DMA transfer, and restore once at the
++ * end.  Vendor's dsi_message_tx() does no prepare/restore per transfer (the
++ * mode switch happens in dsi_display_enable), which is why it can afford to
++ * send the three page commands back to back and still keep them inside the
++ * front porch.  Only the first command waits for the frame boundary; the
++ * following ones are fired immediately, exactly like broadcast_cmd().
++ */
++
++int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
++				struct mipi_dsi_host *slave_host,
++				const struct mipi_dsi_msg *msgs, int count)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	u32 offset = 0;
++	int i, len, ret;
++
++	if (!msgs || count <= 0)
++		return -EINVAL;
++
++	if (!msm_host->power_on || !msm_host->mode)
++		return -EINVAL;
++
++	mutex_lock(&msm_host->cmd_mutex);
++
++	struct msm_dsi_host *slave = slave_host ? to_msm_dsi_host(slave_host) : NULL;
++	u32 slave_offset = 0;
++	int sret = 0;
++
++	/*
++	 * Schedule the whole batch for the first line of the vertical front
++	 * porch on *both* controllers.  Each link has its own command buffer
++	 * and its own schedule register; the vendor arms every controller in
++	 * dsi_display_broadcast_cmd() for the same reason.
++	 */
++	/*
++	 * Do NOT arm the per-line schedule (0x100): the controller accepts the
++	 * value but never releases the batch on that line.  The release point
++	 * comes from the caller instead - this entry point is invoked from a
++	 * drm_vblank_work, i.e. right after the vblank interrupt, so the
++	 * video-done wait inside dsi_cmd_dma_tx() must be skipped or it burns
++	 * its 70ms timeout and lands anywhere.
++	 */
++	/*
++	 * Do NOT arm DSI_DMA_SCHEDULE_CTRL(0x100) here.  The vendor relies on it
++	 * exclusively, but on this controller it is write-only in practice:
++	 * measured 0x100 = BIT(28)|line stays set and is never consumed, so the
++	 * DMA never gets released and every batch ends in -ETIMEDOUT.  The frame
++	 * boundary is provided by the VIDEO_DONE interrupt instead.
++	 */
++	msm_host->dma_sched_line = 0;
++	if (slave)
++		slave->dma_sched_line = 0;
++
++	msm_host->skip_video_wait = false;
++	if (slave)
++		slave->skip_video_wait = false;
++
++	/*
++	 * Go through the same prepare step as a single transfer: it brings up
++	 * the link clock and MDSS power. Skipping it leaves the DMA engine
++	 * unable to complete and every batch ends in -ETIMEDOUT.
++	 */
++	ret = msm_dsi_host_xfer_prepare(host, &msgs[0]);
++	if (ret) {
++		msm_host->dma_sched_line = 0;
++		mutex_unlock(&msm_host->cmd_mutex);
++		return ret;
++	}
++
++	if (slave_host) {
++		ret = msm_dsi_host_xfer_prepare(slave_host, &msgs[0]);
++		if (ret) {
++			msm_dsi_host_xfer_restore(host, &msgs[0]);
++			msm_host->dma_sched_line = 0;
++			to_msm_dsi_host(slave_host)->dma_sched_line = 0;
++			mutex_unlock(&msm_host->cmd_mutex);
++			return ret;
++		}
++	}
++
++	for (i = 0; i < count; i++) {
++		len = dsi_cmd_dma_add(msm_host, &msgs[i], offset,
++				      i == count - 1);
++		if (len < 0) {
++			msm_dsi_host_xfer_restore(host, &msgs[0]);
++			mutex_unlock(&msm_host->cmd_mutex);
++			return len;
++		}
++		offset += len;
++	}
++
++	/*
++	 * Build the same three commands into the slave's own tx buffer as
++	 * well.  The slave controller reads its own IOVA, so reusing the
++	 * master's dma_base sends it an empty buffer - that is what turned the
++	 * screen fully white when only the schedule was mirrored.
++	 */
++	if (slave) {
++		for (i = 0; i < count; i++) {
++			struct mipi_dsi_msg smsg = msgs[i];
++
++			/*
++			 * The virtual channel is baked into the packet header,
++			 * and the slave owns its own channel.  Reusing the
++			 * master's message verbatim sent the slave's batch to
++			 * the master's channel, where it was dropped - that is
++			 * what left one half of the panel unscanned (half-white)
++			 * and the touch half unconfigured.
++			 */
++			smsg.channel = slave->channel;
++			len = dsi_cmd_dma_add(slave, &smsg, slave_offset,
++					      i == count - 1);
++			if (len < 0) {
++				ret = len;
++				goto out_restore;
++			}
++			slave_offset += len;
++		}
++	}
++
++	/*
++	 * Trigger the master first: both links have to fire inside the same
++	 * VFP, and whichever one goes second loses ~10-20us to the mutex and
++	 * register programming in between.  Measured with the slave first, the
++	 * master half was the one that missed the window (left half garbled).
++	 */
++	/*
++	 * Arm both controllers, wait for a single video-done boundary, then
++	 * trigger them back to back.  Waiting per link (the previous shape)
++	 * put the two halves in different frames: one landed in VFP, the other
++	 * one frame later, which showed up as one half white and one half
++	 * garbled.
++	 */
++	msm_host->defer_fire = true;
++	if (slave)
++		slave->defer_fire = true;
++
++	ret = dsi_cmd_dma_tx(msm_host, offset, true);
++	if (slave)
++		sret = dsi_cmd_dma_tx(slave, slave_offset, true);
++
++	msm_host->defer_fire = false;
++	if (slave)
++		slave->defer_fire = false;
++
++	if (ret >= 0) {
++		/*
++		 * Release the DMA inside the vertical front porch, using the
++		 * DPU's real-time scan line - the same primitive
++		 * sde_encoder_vid_wait_for_active() uses on the vendor side.
++		 * Polling the hardware removes the interrupt-to-write jitter
++		 * that used to push the page switch into the active scan and
++		 * trip the touch firmware watchdog.
++		 */
++		if (msm_dpu_dfps_line_count && msm_host->mode) {
++			int line, guard = 4000;
++
++			while (guard--) {
++				line = msm_dpu_dfps_line_count();
++				if (line < 0)
++					break;
++				if (line >= msm_host->mode->vdisplay)
++					break;
++				udelay(10);
++			}
++		}
++
++		dsi_write(msm_host, REG_DSI_TRIG_DMA, 1);
++		if (slave)
++			dsi_write(slave, REG_DSI_TRIG_DMA, 1);
++		wmb();
++
++		ret = wait_for_completion_timeout(&msm_host->dma_comp,
++						  msecs_to_jiffies(200));
++		if (ret == 0)
++			ret = -ETIMEDOUT;
++		else
++			ret = offset;
++	}
++	
++
++out_restore:
++	msm_host->dma_sched_line = 0;
++	msm_host->skip_video_wait = false;
++	if (slave) {
++		slave->dma_sched_line = 0;
++		slave->skip_video_wait = false;
++	}
++
++	msm_dsi_host_xfer_restore(host, &msgs[0]);
++	if (slave)
++		msm_dsi_host_xfer_restore(slave_host, &msgs[0]);
++
++	mutex_unlock(&msm_host->cmd_mutex);
++
++	if (ret < 0)
++		return ret;
++	return sret < 0 ? sret : 0;
++}
++
+ static void dsi_err_worker(struct work_struct *work)
+ {
+ 	struct msm_dsi_host *msm_host =
+@@ -1702,8 +2130,19 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
+ 	if (isr & DSI_IRQ_ERROR)
+ 		dsi_error(msm_host);
+ 
+-	if (isr & DSI_IRQ_VIDEO_DONE)
++	if (isr & DSI_IRQ_VIDEO_DONE) {
++		if (msm_host->pending_fire) {
++			struct msm_dsi_host *ps = msm_host->pending_slave;
++
++			msm_host->pending_fire = false;
++			msm_host->pending_slave = NULL;
++			dsi_write(msm_host, REG_DSI_TRIG_DMA, 1);
++			if (ps)
++				dsi_write(ps, REG_DSI_TRIG_DMA, 1);
++			wmb();
++		}
+ 		complete(&msm_host->video_comp);
++	}
+ 
+ 	if (isr & DSI_IRQ_CMD_DMA_DONE)
+ 		complete(&msm_host->dma_comp);
+@@ -1783,7 +2222,14 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&msm_host->cmd_mutex);
++	/*
++	 * Callers that pass MSM_DSI_MSG_SKIP_VIDEO_WAIT are sending commands
++	 * across a timing change; the video-done wait would time out there.
++	 */
++	msm_host->skip_video_wait =
++		!!(msg->flags & MSM_DSI_MSG_SKIP_VIDEO_WAIT);
+ 	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
++	msm_host->skip_video_wait = false;
+ 	mutex_unlock(&msm_host->cmd_mutex);
+ 
+ 	return ret;
+@@ -2186,8 +2632,14 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ 
+ 	/* TODO: vote for bus bandwidth */
+ 
+-	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
+-		dsi_set_tx_power_mode(0, msm_host);
++	/*
++	 * Set the TX mode explicitly for both cases: the reset default of
++	 * REG_DSI_CMD_DMA_CTRL is HS, so a command that asks for LP but leaves
++	 * the register alone still goes out in HS mode and lands on the panel's
++	 * display side instead of the touch half.
++	 */
++	dsi_set_tx_power_mode((msg->flags & MIPI_DSI_MSG_USE_LPM) ? 1 : 0,
++			      msm_host);
+ 
+ 	msm_host->dma_cmd_ctrl_restore = dsi_read(msm_host, REG_DSI_CTRL);
+ 	dsi_write(msm_host, REG_DSI_CTRL,
+@@ -2368,12 +2820,31 @@ void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host, u32 dma_base,
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	/*
++	 * Both controllers of a bonded pair are triggered from here, so the
++	 * schedule has to be armed on each one individually - the register is
++	 * per controller.
++	 */
++	if (msm_host->dma_sched_line) {
++		dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL,
++			  BIT(28) | (msm_host->dma_sched_line & 0xffff));
++		wmb();
++	}
++
+ 	dsi_write(msm_host, REG_DSI_DMA_BASE, dma_base);
+ 	dsi_write(msm_host, REG_DSI_DMA_LEN, len);
+-	dsi_write(msm_host, REG_DSI_TRIG_DMA, 1);
++	if (!msm_host->defer_fire) {
++		dsi_write(msm_host, REG_DSI_TRIG_DMA, 1);
++		/* Make sure trigger happens */
++		wmb();
++	}
+ 
+-	/* Make sure trigger happens */
+-	wmb();
++	if (msm_host->dma_sched_line)
++		dev_dbg(&msm_host->pdev->dev, "diag: trig_done id=%d sched_after=0x%08x trig_ctrl=0x%08x status0=0x%08x\n",
++			 msm_host->id,
++			 dsi_read(msm_host, REG_DSI_DMA_SCHEDULE_CTRL),
++			 dsi_read(msm_host, REG_DSI_TRIG_CTRL),
++			 dsi_read(msm_host, REG_DSI_STATUS0));
+ }
+ 
+ void msm_dsi_host_set_phy_mode(struct mipi_dsi_host *host,
+@@ -2473,6 +2944,183 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
+ 	return 0;
+ }
+ 
++/*
++ * DSI Timing DB: a shadow copy of the video timing registers. Writing 1 to
++ * TIMING_DB_MODE latches the following ACTIVE_* / TOTAL writes into that
++ * shadow set, writing 0 commits them at the next vsync. The vendor display
++ * stack uses it for seamless dynamic fps; mainline only had the timing
++ * registers themselves, so a timing change mid-stream used to be applied
++ * immediately and produced a torn frame.
++ */
++#define REG_DSI_TIMING_DB_MODE		0x1E8
++
++/**
++ * msm_dsi_host_dfps_update() - change the panel refresh rate in place
++ * @host:          DSI host
++ * @new_fps:       requested refresh rate
++ * @is_bonded_dsi: whether both DSI links drive the same panel
++ *
++ * Keeps the pixel clock and every horizontal porch untouched and moves the
++ * delta into VFP, exactly like the vendor dfps "vfp porch" method, so the
++ * DSI link rate does not change and only the frame duration does.
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++void msm_dsi_host_wait_vfp(struct mipi_dsi_host *host)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	int line, guard = 4000;
++
++	if (!msm_host || !msm_host->mode)
++		return;
++
++	while (guard--) {
++		line = msm_dpu_dfps_line_count();
++		if (line < 0 || line >= msm_host->mode->vdisplay)
++			return;
++		udelay(10);
++	}
++}
++
++void msm_dsi_host_dfps_latch(struct mipi_dsi_host *host)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++
++	if (!msm_host)
++		return;
++
++	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 0);
++	wmb();
++}
++
++int msm_dsi_host_dfps_update(struct mipi_dsi_host *host, u32 new_fps,
++			     bool is_bonded_dsi, bool commit)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	struct drm_display_mode *mode = msm_host->mode;
++	u32 base_fps, base_vtotal, new_vtotal;
++
++	if (!mode || !msm_host->power_on)
++		return -ENODEV;
++
++	/*
++	 * The DRM core re-duplicates the mode into msm_host->mode on every
++	 * atomic check, so the mode itself cannot hold dfps state. Keep a
++	 * private baseline (taken from the first request) and always compute
++	 * from it; that also stops repeated 120 -> 60 -> 90 round trips from
++	 * accumulating rounding drift.
++	 */
++	if (!msm_host->dfps_base_fps) {
++		/*
++		 * The baseline is always the panel's 120 Hz mode, not whatever
++		 * mode happens to be active: when the compositor picks the
++		 * 60 Hz sibling mode directly, msm_host->mode already carries
++		 * vtotal 5516 and deriving the baseline from it would double
++		 * the stretch on the next request.
++		 */
++		msm_host->dfps_base_fps = 120;
++		msm_host->dfps_base_vtotal = 2758;
++		msm_host->dfps_base_vsync_start = 2586;
++		msm_host->dfps_base_vsync_end = 2590;
++		msm_host->dfps_base_vtotal = 2758;
++		msm_host->dfps_cur_fps = drm_mode_vrefresh(mode);
++	}
++
++	base_fps = msm_host->dfps_base_fps;
++	base_vtotal = msm_host->dfps_base_vtotal;
++
++	if (!new_fps || new_fps == msm_host->dfps_cur_fps)
++		return 0;
++
++	new_vtotal = DIV_ROUND_CLOSEST_ULL((u64)base_vtotal * base_fps, new_fps);
++
++	/* the active area has to stay inside the frame */
++	if (new_vtotal <= msm_host->dfps_base_vsync_end)
++		return -EINVAL;
++
++	mutex_lock(&msm_host->dev_mutex);
++
++	/*
++	 * Vendor order: DSI writes the new timing into the shadow registers
++	 * (DB_MODE=1), the DPU interface is kicked over to the new timing, and
++	 * only then does DSI commit (DB_MODE=0) - so the panel never sees a
++	 * frame where the controller and the interface disagree.  Doing it the
++	 * other way round (DSI immediate, DPU afterwards) is what still showed
++	 * a very short duplicated frame on 60 -> 120.
++	 */
++	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 1);
++	wmb();
++
++	/*
++	 * Publish the new rate *before* dsi_timing_setup(): that function
++	 * re-derives the dfps vtotal from dfps_cur_fps, so leaving the old
++	 * value in place while going 60 -> 120 recomputes 5516 and programs
++	 * the 60 Hz timing under a 120 Hz mode - the panel then repeats part
++	 * of the image ("stuck on a duplicated screen").  With cur_fps already
++	 * at the new value the branch either applies the right offset (going
++	 * down) or stays out of the way (going back to the base rate).
++	 */
++	msm_host->dfps_cur_fps = new_fps;
++
++	mode->vtotal = new_vtotal;
++	/* vsync stays put, so the whole delta lands in VFP (not VBP) */
++	mode->vsync_start = msm_host->dfps_base_vsync_start;
++	mode->vsync_end = msm_host->dfps_base_vsync_end;
++
++	dsi_timing_setup(msm_host, is_bonded_dsi);
++
++	/*
++	 * Vendor flushes the shadow timing immediately after programming it
++	 * (dsi_ctrl_hw_cmn.c: "DSI_W32(ctrl, DSI_DSI_TIMING_FLUSH, 0x1)").
++	 * mainline never wrote this register, so the new VFP could sit in the
++	 * shadow cell past the frame boundary - one more frame at the old
++	 * rate, i.e. the short duplicated image on 60 -> 120.
++	 */
++	dsi_write(msm_host, 0x1E4, 0x1);
++
++	wmb();
++
++	/*
++	 * Split the latch: the caller updates the DPU interface between the
++	 * two halves so both sides take effect on the same frame.  Doing the
++	 * whole DSI side (including this ~2ms latch wait) before touching the
++	 * DPU leaves a window where DSI already scans at the new rate while
++	 * the INTF still emits the old one - visible as a jolt on 120->60 and
++	 * a duplicated frame on 60->120.
++	 */
++	if (commit) {
++		/* DPU has already been moved; latch the DSI timing now */
++		dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 0);
++		wmb();
++	}
++
++	mutex_unlock(&msm_host->dev_mutex);
++
++	pr_info("dsi%d: dfps %u -> %u Hz (vtotal %u -> %u)\n",
++		msm_host->id, base_fps, new_fps, base_vtotal, new_vtotal);
++
++	return 0;
++}
++
++/**
++ * msm_dsi_host_dfps_get_fps() - current dfps refresh rate
++ * @host: DSI host
++ *
++ * Returns the refresh rate the controller is currently programmed for, or the
++ * mode's own rate when dfps has never been used.
++ */
++u32 msm_dsi_host_dfps_get_fps(struct mipi_dsi_host *host)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++
++	if (msm_host->dfps_cur_fps)
++		return msm_host->dfps_cur_fps;
++	if (msm_host->mode)
++		return drm_mode_vrefresh(msm_host->mode);
++
++	return 0;
++}
++
+ static void msm_dsi_sfpb_config(struct msm_dsi_host *msm_host, bool enable)
+ {
+ 	enum sfpb_ahb_arb_master_port_en en;
+@@ -2598,6 +3246,18 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
+ 		return -ENOMEM;
+ 	}
+ 
++	/*
++	 * Deliberately do NOT re-sync dfps_cur_fps from the new mode here.
++	 * The DRM core re-duplicates the mode on every atomic check, and the
++	 * mode it hands back carries the panel's base rate (120 Hz) even while
++	 * dfps has the hardware running at 60 Hz.  Copying vrefresh into
++	 * dfps_cur_fps would therefore silently reset the dfps state, and the
++	 * next `echo 120` would be treated as a no-op (measured on hardware:
++	 * the 60 -> 120 request never reached msm_dsi_host_dfps_update).
++	 * dsi_timing_setup() re-applies the dfps offset from dfps_cur_fps, so
++	 * the mode copy does not need to carry it.
++	 */
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+index 596999a392f4..437a05d7ffdb 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -5,6 +5,9 @@
+ 
+ #include "drm/drm_bridge_connector.h"
+ 
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++
+ #include "msm_kms.h"
+ #include "dsi.h"
+ #include "drm/drm_notifier.h"
+@@ -501,6 +504,7 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
+ 		return PTR_ERR(dsi_bridge);
+ 
+ 	dsi_bridge->id = msm_dsi->id;
++	msm_dsi->encoder = encoder;
+ 
+ 	bridge = &dsi_bridge->base;
+ 
+@@ -584,6 +588,8 @@ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
+ 	return true;
+ }
+ 
++static void dsi_mgr_dfps_sysfs_add(struct msm_dsi *msm_dsi);
++
+ int msm_dsi_manager_register(struct msm_dsi *msm_dsi)
+ {
+ 	struct msm_dsi_manager *msm_dsim = &msm_dsim_glb;
+@@ -615,6 +621,10 @@ int msm_dsi_manager_register(struct msm_dsi *msm_dsi)
+ 		goto fail;
+ 	}
+ 
++	/* expose the runtime refresh-rate knob on the master link */
++	if (id == msm_dsim->master_dsi_link_id)
++		dsi_mgr_dfps_sysfs_add(msm_dsi);
++
+ 	return 0;
+ 
+ fail:
+@@ -647,3 +657,228 @@ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
+ {
+ 	return msm_dsi->te_source;
+ }
++
++/**
++ * msm_dsi_manager_dfps_set() - change the panel refresh rate at runtime
++ * @new_fps: requested refresh rate in Hz
++ *
++ * Both links of a bonded DSI pair drive the same panel, so both controllers
++ * have to be reprogrammed. The controller-side work lives in
++ * msm_dsi_host_dfps_update().
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++static int msm_dsi_manager_dfps_apply(struct msm_dsi *master,
++				      struct msm_dsi *slave, u32 fps, u32 cur_fps)
++{
++	int ret;
++
++	/*
++	 * Always move the DSI link first, then the DPU INTF.  Programming the
++	 * interface before the controller leaves the pipeline unable to lock
++	 * (measured: vsync collapses to ~3/s right after a 60 -> 120 switch,
++	 * and the panel shows a duplicated image).  The earlier
++	 * direction-dependent ordering did that on the shrink and is wrong.
++	 */
++	/*
++	 * Begin both links (shadow timing armed), move the DPU interface, then
++	 * commit both links.  This mirrors what the vendor gets for free by
++	 * doing the whole switch inside one commit: DSI and INTF always change
++	 * on the same frame.
++	 */
++	ret = msm_dsi_host_dfps_update(master->host, fps, IS_BONDED_DSI(), false);
++	if (ret)
++		return ret;
++
++	if (IS_BONDED_DSI() && slave && slave->host) {
++		ret = msm_dsi_host_dfps_update(slave->host, fps, true, false);
++		if (ret)
++			return ret;
++	}
++
++	if (msm_dfps_dpu_hook && master->encoder)
++		msm_dfps_dpu_hook(master->encoder, fps);
++
++	/* latch is deferred to msm_dsi_manager_dfps_latch() after kickoff */
++	return 0;
++}
++
++/*
++ * Latch the DSI timing programmed by msm_dsi_manager_dfps_commit_apply().
++ * Kept separate so it can run *after* commit_modeset_enables() (i.e. after
++ * the DPU kickoff): that is the vendor's post-kickoff ordering, and it is
++ * what stops the interface and the controller from disagreeing for one frame.
++ */
++/*
++ * Send the touch sync-pen between the kickoff and the DSI timing latch.
++ * Vendor does exactly this (sde_encoder_kickoff: kickoff -> pen -> later
++ * DB=0), so the DDIC learns about the new rate while the old timing is
++ * still in effect; doing it after DB=0 lets the panel process one frame
++ * with the new timings but the old internal state - the 60 -> 120 repeat.
++ */
++void msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps)
++{
++	struct msm_dsi *master;
++
++	master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
++	if (!master || !master->host || !fps)
++		return;
++
++	msm_dsi_host_wait_vfp(master->host);
++
++	if (msm_dfps_sync_pen_hook)
++		msm_dfps_sync_pen_hook(fps);
++}
++
++void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps)
++{
++	struct msm_dsi *master;
++	struct msm_dsi *slave;
++
++	master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
++	if (!master || !master->host)
++		return;
++
++	slave = IS_BONDED_DSI() ?
++		dsi_mgr_get_other_dsi(msm_dsim_glb.master_dsi_link_id) : NULL;
++
++	msm_dsi_host_dfps_latch(master->host);
++	if (slave && slave->host)
++		msm_dsi_host_dfps_latch(slave->host);
++
++	(void)fps;
++}
++
++static int __maybe_unused msm_dsi_manager_dfps_set(u32 new_fps)
++{
++	struct msm_dsi *master;
++	struct msm_dsi *slave;
++	u32 cur_fps;
++
++	master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
++	if (!master || !master->host)
++		return -ENODEV;
++
++	slave = IS_BONDED_DSI() ?
++		dsi_mgr_get_other_dsi(msm_dsim_glb.master_dsi_link_id) : NULL;
++
++	cur_fps = msm_dsi_host_dfps_get_fps(master->host);
++	if (!cur_fps || cur_fps == new_fps)
++		return 0;
++
++	/*
++	 * One shot: the panel is a TDDI part and every intermediate timing is
++	 * a window in which the touch controller sees a frame it cannot
++	 * sync to, so stepping the change makes things worse, not better.
++	 */
++	return msm_dsi_manager_dfps_apply(master, slave, new_fps, cur_fps);
++}
++
++/*
++ * msm_dsi_manager_dfps_commit_apply() - apply a pending dfps change
++ * @dev: DRM device
++ * @fps: requested refresh rate
++ *
++ * Called from msm_atomic_commit_tail() after the planes have been programmed
++ * and before the flush goes out, so the DSI timing and the DPU interface
++ * timing are latched by the same commit instead of one frame apart. That
++ * one-frame skew is what the panel shows as a flash when going 60 -> 120.
++ */
++u32 msm_dsi_manager_dfps_commit_apply(struct drm_device *dev, u32 fps)
++{
++	struct msm_dsi *master;
++	struct msm_dsi *slave;
++	u32 cur_fps;
++
++	master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
++	if (!master || !master->host)
++		return 0;
++
++	slave = IS_BONDED_DSI() ?
++		dsi_mgr_get_other_dsi(msm_dsim_glb.master_dsi_link_id) : NULL;
++
++	cur_fps = msm_dsi_host_dfps_get_fps(master->host);
++	if (!cur_fps || cur_fps == fps)
++		return 0;
++
++	msm_dsi_manager_dfps_apply(master, slave, fps, cur_fps);
++
++	return fps;
++}
++
++static ssize_t dfps_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t len)
++{
++	struct msm_dsi *msm_dsi = dev_get_drvdata(dev);
++	struct drm_device *drm_dev;
++	struct drm_atomic_commit *state;
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_crtc *crtc;
++	struct msm_drm_private *priv;
++	u32 fps, old_fps;
++	int ret;
++
++	ret = kstrtou32(buf, 10, &fps);
++	if (ret)
++		return ret;
++
++	if (!msm_dsi || !msm_dsi->dev)
++		return -ENODEV;
++
++	drm_dev = msm_dsi->dev;
++	priv = drm_dev->dev_private;
++	if (!priv || !priv->kms)
++		return -ENODEV;
++
++	old_fps = msm_dsi_host_dfps_get_fps(msm_dsi->host);
++
++	priv->kms->pending_dfps_fps = fps;
++
++	dev_info(dev, "dfps_store: id=%d requested %u Hz (from %u)\n",
++		 msm_dsi->id, fps, old_fps);
++
++	/*
++	 * Nothing else in the system changes, so build a commit of our own and
++	 * let msm_atomic_commit_tail() apply the pending rate while it holds
++	 * the CRTC locks and is about to flush.
++	 */
++	state = drm_atomic_commit_alloc(drm_dev);
++	if (!state)
++		return -ENOMEM;
++
++	drm_modeset_acquire_init(&ctx, 0);
++	state->acquire_ctx = &ctx;
++retry:
++	ret = drm_modeset_lock_all_ctx(drm_dev, &ctx);
++	if (!ret) {
++		struct drm_crtc_state *crtc_state;
++
++		drm_for_each_crtc(crtc, drm_dev) {
++			crtc_state = drm_atomic_get_crtc_state(state, crtc);
++			if (IS_ERR(crtc_state)) {
++				ret = PTR_ERR(crtc_state);
++				break;
++			}
++		}
++	}
++	if (!ret)
++		ret = drm_atomic_commit(state);
++	if (ret == -EDEADLK) {
++		drm_modeset_backoff(&ctx);
++		goto retry;
++	}
++
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++	drm_atomic_commit_put(state);
++
++	return ret ? ret : len;
++}
++static DEVICE_ATTR_WO(dfps);
++
++static void dsi_mgr_dfps_sysfs_add(struct msm_dsi *msm_dsi)
++{
++	if (device_create_file(&msm_dsi->pdev->dev, &dev_attr_dfps))
++		pr_warn("dsi%d: failed to create dfps sysfs entry\n",
++			msm_dsi->id);
++}
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index a8babf1dbe0d..78c8daba43ae 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -4,8 +4,11 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ 
++#include <linux/delay.h>
++
+ #include <drm/drm_atomic_uapi.h>
+ #include <drm/drm_vblank.h>
++#include <drm/drm_vblank_work.h>
+ 
+ #include "msm_atomic_trace.h"
+ #include "msm_drv.h"
+@@ -210,6 +213,7 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ 	return drm_atomic_helper_check(dev, state);
+ }
+ 
++
+ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ {
+ 	struct drm_device *dev = state->dev;
+@@ -218,6 +222,7 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	struct drm_crtc *async_crtc = NULL;
+ 	unsigned crtc_mask = get_crtc_mask(state);
+ 	bool async = can_do_async(state, &async_crtc);
++	u32 applied_dfps_fps = 0;
+ 
+ 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
+ 
+@@ -246,8 +251,32 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	 */
+ 	drm_atomic_helper_commit_modeset_disables(dev, state);
+ 	drm_atomic_helper_commit_planes(dev, state, 0);
++
++	/*
++	 * A refresh-rate change requested from outside the commit path (the
++	 * dfps sysfs knob) is applied here: the planes are programmed and we
++	 * are about to flush, so the DSI timing and the DPU interface timing
++	 * land on the same frame boundary instead of one frame apart.
++	 */
++	if (kms->pending_dfps_fps) {
++		u32 fps = kms->pending_dfps_fps;
++
++		kms->pending_dfps_fps = 0;
++		applied_dfps_fps = msm_dsi_manager_dfps_commit_apply(dev, fps);
++	}
++
+ 	drm_atomic_helper_commit_modeset_enables(dev, state);
+ 
++	/*
++	 * The TDDI touch half is moved after the interface has actually
++	 * switched: this is the mainline equivalent of the vendor's
++	 * post-kickoff dsi_panel_sync_pen_fps().  Sending it earlier (from
++	 * dfps_store) queues the page-0x2A write against the new timing while
++	 * the controller is still scanning the old one, so the per-line DMA
++	 * schedule never matches and the write lands mid-scan -> white screen.
++	 */
++
++
+ 	if (async) {
+ 		struct msm_pending_timer *timer =
+ 			&kms->pending_timers[drm_crtc_index(async_crtc)];
+@@ -303,6 +332,15 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	trace_msm_atomic_flush_commit(crtc_mask);
+ 	kms->funcs->flush_commit(kms, crtc_mask);
+ 	unlock_crtcs(kms, crtc_mask);
++
++	/*
++	 * Vendor ordering: kickoff -> touch pen -> (later) TIMING_DB_MODE=0.
++	 * The DDIC must learn the new rate while the old timings are still
++	 * running, otherwise it handles the first fast frame with the old
++	 * internal state and repeats it.
++	 */
++	if (applied_dfps_fps && msm_dfps_sync_pen_hook)
++		msm_dsi_manager_dfps_pen(dev, applied_dfps_fps);
+ 	/*
+ 	 * Wait for flush to complete:
+ 	 */
+@@ -315,6 +353,18 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	lock_crtcs(kms, crtc_mask);
+ 	kms->funcs->complete_commit(kms, crtc_mask);
+ 	unlock_crtcs(kms, crtc_mask);
++
++	/*
++	 * Vendor order is kickoff -> wait_for_commit_done -> complete_commit
++	 * -> ~2ms -> TIMING_DB_MODE=0.  commit_modeset_enables() is a no-op
++	 * for a pure dfps commit, so the interface is only really kicked by
++	 * flush_commit() above; latching earlier re-introduced the one-frame
++	 * mismatch on 60 -> 120.
++	 */
++	if (applied_dfps_fps) {
++		msleep(2);
++		msm_dsi_manager_dfps_latch(dev, applied_dfps_fps);
++	}
+ 	kms->funcs->disable_commit(kms);
+ 
+ 	drm_atomic_helper_commit_hw_done(state);
+diff --git a/drivers/gpu/drm/msm/msm_kms.h b/drivers/gpu/drm/msm/msm_kms.h
+index f25b31e502d2..fd624c146a24 100644
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -158,6 +158,14 @@ struct msm_kms {
+ 	/* disp snapshot support */
+ 	struct kthread_worker *dump_worker;
+ 	struct kthread_work dump_work;
++
++	/*
++	 * Refresh-rate change requested from outside the DRM commit path.
++	 * It is applied inside msm_atomic_commit_tail() so the DSI timing and
++	 * the DPU interface timing land on the same frame boundary instead of
++	 * one frame apart (which the panel shows as a flash).
++	 */
++	u32 pending_dfps_fps;
+ 	struct mutex dump_mutex;
+ 
+ 	/*
+@@ -240,4 +248,51 @@ static inline void msm_drm_kms_uninit(struct device *dev)
+ 
+ #endif
+ 
++/*
++ * dfps: the DSI controller on its own only changes how the panel is clocked
++ * out. The DPU INTF is what generates the vsync that paces the whole
++ * pipeline, so the refresh rate only really changes when both sides move.
++ * The DPU encoder installs this hook; the DSI dfps path calls it after
++ * reprogramming its own timing.
++ */
++extern void (*msm_dfps_dpu_hook)(struct drm_encoder *enc, u32 fps);
++
++/* real-time scan line of the video interface, -1 when unavailable */
++extern int msm_dpu_dfps_line_count(void);
++
++/*
++ * The nabu panel is a TDDI part: its touch controller is clocked off the
++ * display timing and has to be told about every refresh-rate change, or its
++ * firmware watchdog trips and touch stops scanning. The panel driver installs
++ * this hook; the dfps path calls it after reprogramming the timing.
++ */
++extern int (*msm_dfps_sync_pen_hook)(u32 fps);
++
++/* one trigger for several DCS commands, scheduled to the VFP start */
++struct mipi_dsi_host;
++struct mipi_dsi_msg;
++int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
++				struct mipi_dsi_host *slave_host,
++				const struct mipi_dsi_msg *msgs, int count);
++
++/*
++ * Direction hint for the panel's touch-rate notification: true while the
++ * frame is shrinking (60 -> 120), where the DSI video-done boundary the
++ * command path normally waits for never arrives and the 70 ms timeout makes
++ * the switch visibly flash.
++ */
++
++
++/* applied from msm_atomic_commit_tail() while the commit holds the locks */
++u32 msm_dsi_manager_dfps_commit_apply(struct drm_device *dev, u32 fps);
++void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps);
++void msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps);
++
++/*
++ * Internal DSI message flag (not a DRM ABI): send the command without waiting
++ * for a video-done frame boundary. Needed by the TDDI sync-pen command, whose
++ * 70 ms wait cannot be satisfied while the frame timing is changing.
++ */
++#define MSM_DSI_MSG_SKIP_VIDEO_WAIT	BIT(2)
++
+ #endif /* __MSM_KMS_H__ */
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36523.c b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+index 1edf1c8c5a44..4c478be2e1b3 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+@@ -22,6 +22,8 @@
+ #include <drm/drm_of.h>
+ #include <drm/drm_panel.h>
+ 
++#include "../msm/msm_kms.h"
++
+ #define DSI_NUM_MIN 1
+ 
+ struct panel_info {
+@@ -58,6 +60,98 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
+ 	return container_of(panel, struct panel_info, panel);
+ }
+ 
++/*
++ * The nabu panel is a TDDI part: its touch controller is clocked off the
++ * display timing and has to be told which refresh rate the panel is being
++ * switched to. Without the notification its firmware watchdog trips and touch
++ * stops scanning until the driver is reloaded - which is exactly what happens
++ * when dfps is used without this hook.
++ *
++ * Byte values are taken verbatim from the stock dtbo
++ * (qcom,mdss-dsi-dispparam-pen-120hz-command / -60hz-command): enter page 0x2A,
++ * write 0x0d for 120 Hz or 0x0c for 60 Hz to reg 0x23, return to page 0x10.
++ */
++static struct panel_info *nabu_sync_panel;
++
++int (*msm_dfps_sync_pen_hook)(u32 fps);
++
++/*
++ * Set by dfps_store() for the duration of one notification: when the frame
++ * shrinks (60 -> 120), the DSI controller has no VIDEO_DONE boundary left to
++ * wait for, and the 70 ms timeout delays the page write past the point where
++ * the panel is consistent - which shows up as a flash.  Skipping the wait is
++ * fine only because the command is sent after the timing change has landed.
++ */
++bool msm_dfps_sync_pen_skip_wait;
++
++/*
++ * Forward a refresh-rate change to the TDDI touch half.
++ *
++ * Called from dfps_store() *after* the atomic commit has switched the timing:
++ * the panel is already scanning at the new rate, so the page-0x2A write is
++ * consistent with it.  Sending the sequence before the commit leaves the touch
++ * IC on the new rate while the panel still runs the old one for a commit
++ * interval, and its firmware watchdog trips (`Recover for fw reset, FD`).
++ *
++ * The 1 ms pause before the page restore is mandatory: three back-to-back
++ * writes leave the display IC on page 0x2A while the scan side keeps
++ * programming, which shows as a blank panel.
++ */
++
++static int nabu_sync_pen_fps(u32 fps)
++{
++	struct panel_info *pinfo = nabu_sync_panel;
++	struct mipi_dsi_device *dsi;
++	struct mipi_dsi_msg msgs[3];
++	u8 page[2] = { 0xff, 0x2a };
++	u8 rate[2] = { 0x23, 0x00 };
++	u8 restore[2] = { 0xff, 0x10 };
++	int ret;
++
++	if (!pinfo || !pinfo->dsi[0])
++		return -ENODEV;
++
++	if (fps != 120 && fps != 60)
++		return -EINVAL;
++
++	dsi = pinfo->dsi[0];
++	rate[1] = (fps == 120) ? 0x0d : 0x0c;
++
++	memset(msgs, 0, sizeof(msgs));
++	msgs[0].channel = dsi->channel;
++	msgs[0].type = MIPI_DSI_DCS_SHORT_WRITE_PARAM;
++	/*
++	 * vendor runs this command set in LP mode (dsi_lp_mode in the DT):
++	 * each transfer then takes ~20us, which is what spaces the three
++	 * commands far enough apart for the TDDI to accept the page restore.
++	 * The earlier "LP causes continuous flicker" observation came from
++	 * commands landing in the active scan (TRIG_CTRL bit12 was set); with
++	 * the schedule now inside VFP, LP no longer disturbs the video.
++	 */
++	msgs[0].flags = MIPI_DSI_MSG_USE_LPM;
++	msgs[0].tx_buf = page;
++	msgs[0].tx_len = 2;
++
++	msgs[1] = msgs[0];
++	msgs[1].tx_buf = rate;
++
++	msgs[2] = msgs[0];
++	msgs[2].tx_buf = restore;
++
++	/*
++	 * Exactly the vendor shape: three DCS short writes in one DMA packet,
++	 * no delay between them, released by the controller's line scheduler
++	 * inside the vertical blanking interval.
++	 */
++	ret = msm_dsi_host_send_cmd_batch(dsi->host,
++					  pinfo->dsi[1] ? pinfo->dsi[1]->host : NULL,
++					  msgs, 3);
++
++	pr_info("nabu: sync-pen %u Hz (hw-sched) -> %d\n", fps, ret);
++
++	return ret;
++}
++
+ static int elish_boe_init_sequence(struct panel_info *pinfo)
+ {
+ 	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
+@@ -674,6 +768,15 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
+ 	msleep(70);
+ 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x29);
+ 
++	/*
++	 * Vendor runs DISPPARAM_DIMMING (0x53 = 0x2C, BLDIM=1) 120 ms after
++	 * panel-on; the init sequence itself leaves 0x53 at 0x24.  Without
++	 * this switch the panel keeps its own dimming off, which is visible
++	 * at 60 Hz as a faint brightness ripple.
++	 */
++	msleep(120);
++	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x53, 0x2c);
++
+ 	return 0;
+ }
+ 
+@@ -1126,6 +1229,23 @@ static const struct drm_display_mode nabu_csot_modes[] = {
+ 		.vsync_end = 2560 + 26 + 4,
+ 		.vtotal = 2560 + 26 + 4 + 168,
+ 	},
++	{
++		/*
++		 * 60 Hz sibling of the mode above: same pixel clock, same
++		 * porches, vtotal doubled. Exposed so the compositor can offer
++		 * a real refresh-rate choice; the dfps path is what actually
++		 * programs it seamlessly (see msm_dsi_manager_dfps_set()).
++		 */
++		.clock = (1600 + 88 + 40 + 40) * (2560 + 26 + 4 + 168) * 120 / 1000,
++		.hdisplay = 1600,
++		.hsync_start = 1600 + 88,
++		.hsync_end = 1600 + 88 + 40,
++		.htotal = 1600 + 88 + 40 + 40,
++		.vdisplay = 2560,
++		.vsync_start = 2560 + 26,
++		.vsync_end = 2560 + 26 + 4,
++		.vtotal = (2560 + 26 + 4 + 168) * 2,
++	},
+ };
+ 
+ static const struct drm_display_mode j606f_boe_modes[] = {
+@@ -1413,6 +1533,15 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
+ 	if (!pinfo->desc)
+ 		return -ENODEV;
+ 
++	/*
++	 * TDDI panel: let the dfps path tell the touch controller about
++	 * refresh-rate changes (see nabu_sync_pen_fps above).
++	 */
++	if (pinfo->desc == &nabu_csot_desc) {
++		nabu_sync_panel = pinfo;
++		msm_dfps_sync_pen_hook = nabu_sync_pen_fps;
++	}
++
+ 	/* If the panel is dual dsi, register DSI1 */
+ 	if (pinfo->desc->is_dual_dsi) {
+ 		info = &pinfo->desc->dsi_info;
+diff --git a/drivers/video/backlight/ktz8866.c b/drivers/video/backlight/ktz8866.c
+index 53c1301dbb8c..30ce047d7fa5 100644
+--- a/drivers/video/backlight/ktz8866.c
++++ b/drivers/video/backlight/ktz8866.c
+@@ -68,6 +68,144 @@ static int ktz8866_update_bits(struct ktz8866 *ktz, unsigned int reg,
+ 	return regmap_update_bits(ktz->regmap, reg, mask, val);
+ }
+ 
++/*
++ * Vendor brightness curve for this panel (Xiaomi nabu).  The panel is
++ * driven by the KTZ8866 analog IDAC, so the code written to BL_BRT_* is
++ * the actual current setting; the vendor table is strongly non-linear and
++ * keeps mid/low UI levels well above a linear mapping, which keeps the
++ * boost converter out of its low-current ripple region.
++ */
++static const u16 ktz8866_bl_level_remap[2048] = {
++	   0,   17,   17,   31,   40,   54,  107,  132,  163,  186,  213,  222,  241,  260,  279,  300,
++	 321,  330,  349,  365,  379,  395,  408,  419,  430,  440,  449,  458,  466,  485,  507,  525,
++	 540,  558,  573,  583,  594,  607,  621,  635,  646,  659,  669,  676,  681,  690,  703,  711,
++	 720,  728,  738,  746,  751,  759,  768,  775,  783,  789,  797,  804,  810,  815,  821,  830,
++	 835,  842,  847,  852,  859,  862,  868,  874,  879,  886,  891,  897,  902,  911,  916,  921,
++	 926,  930,  936,  940,  944,  948,  952,  957,  962,  966,  970,  974,  978,  980,  984,  988,
++	 992,  996, 1000, 1004, 1008, 1011, 1014, 1018, 1022, 1025, 1029, 1032, 1035, 1038, 1040, 1041,
++	1044, 1048, 1051, 1054, 1057, 1061, 1063, 1065, 1068, 1071, 1075, 1078, 1081, 1084, 1087, 1090,
++	1091, 1094, 1096, 1099, 1102, 1105, 1107, 1108, 1111, 1114, 1117, 1120, 1122, 1124, 1127, 1130,
++	1132, 1135, 1138, 1140, 1142, 1146, 1148, 1151, 1153, 1154, 1156, 1159, 1161, 1163, 1165, 1168,
++	1170, 1172, 1173, 1176, 1178, 1180, 1182, 1185, 1187, 1189, 1190, 1193, 1195, 1197, 1199, 1202,
++	1204, 1206, 1208, 1209, 1211, 1213, 1215, 1217, 1219, 1221, 1222, 1224, 1225, 1227, 1228, 1230,
++	1232, 1234, 1236, 1237, 1238, 1240, 1242, 1243, 1245, 1247, 1249, 1251, 1252, 1253, 1255, 1256,
++	1258, 1260, 1262, 1263, 1265, 1268, 1270, 1272, 1274, 1275, 1276, 1279, 1280, 1282, 1283, 1284,
++	1286, 1287, 1289, 1290, 1292, 1293, 1294, 1296, 1297, 1299, 1300, 1302, 1303, 1304, 1305, 1307,
++	1308, 1310, 1311, 1313, 1314, 1316, 1317, 1318, 1319, 1321, 1322, 1323, 1325, 1326, 1328, 1329,
++	1330, 1332, 1334, 1335, 1337, 1338, 1339, 1341, 1342, 1343, 1345, 1346, 1347, 1348, 1349, 1351,
++	1352, 1353, 1354, 1355, 1356, 1357, 1358, 1360, 1361, 1362, 1363, 1364, 1365, 1366, 1367, 1368,
++	1369, 1370, 1371, 1373, 1374, 1375, 1376, 1377, 1378, 1379, 1380, 1381, 1382, 1383, 1384, 1385,
++	1387, 1388, 1389, 1390, 1391, 1392, 1393, 1395, 1396, 1397, 1398, 1399, 1400, 1401, 1402, 1403,
++	1404, 1405, 1406, 1407, 1408, 1409, 1410, 1411, 1412, 1413, 1414, 1415, 1416, 1417, 1418, 1419,
++	1420, 1421, 1422, 1423, 1424, 1425, 1426, 1427, 1428, 1429, 1430, 1431, 1432, 1433, 1434, 1435,
++	1436, 1437, 1438, 1439, 1440, 1441, 1442, 1443, 1444, 1445, 1446, 1447, 1448, 1449, 1450, 1451,
++	1452, 1453, 1454, 1455, 1456, 1457, 1457, 1458, 1459, 1460, 1461, 1462, 1463, 1464, 1465, 1466,
++	1467, 1467, 1468, 1469, 1470, 1471, 1471, 1472, 1473, 1473, 1474, 1475, 1476, 1477, 1478, 1479,
++	1480, 1481, 1481, 1482, 1483, 1484, 1484, 1485, 1486, 1487, 1488, 1489, 1490, 1490, 1491, 1492,
++	1493, 1494, 1495, 1496, 1497, 1498, 1499, 1500, 1501, 1502, 1503, 1504, 1505, 1506, 1507, 1508,
++	1509, 1510, 1511, 1512, 1513, 1514, 1515, 1516, 1517, 1518, 1519, 1520, 1521, 1522, 1523, 1524,
++	1524, 1524, 1524, 1524, 1524, 1524, 1524, 1525, 1526, 1527, 1528, 1529, 1530, 1531, 1532, 1533,
++	1534, 1535, 1536, 1537, 1538, 1539, 1540, 1541, 1542, 1543, 1544, 1545, 1546, 1547, 1548, 1549,
++	1550, 1551, 1552, 1552, 1552, 1552, 1552, 1552, 1552, 1552, 1552, 1552, 1552, 1552, 1552, 1553,
++	1554, 1554, 1555, 1556, 1556, 1557, 1557, 1558, 1559, 1559, 1560, 1561, 1562, 1562, 1563, 1564,
++	1564, 1565, 1565, 1566, 1566, 1567, 1567, 1567, 1568, 1569, 1569, 1570, 1571, 1572, 1572, 1573,
++	1574, 1574, 1575, 1575, 1576, 1577, 1578, 1578, 1579, 1580, 1581, 1582, 1583, 1584, 1585, 1585,
++	1586, 1586, 1587, 1587, 1588, 1588, 1588, 1588, 1589, 1589, 1589, 1589, 1590, 1590, 1590, 1590,
++	1591, 1592, 1593, 1593, 1594, 1595, 1596, 1596, 1597, 1597, 1598, 1598, 1599, 1599, 1600, 1600,
++	1601, 1602, 1603, 1603, 1604, 1604, 1605, 1605, 1606, 1606, 1607, 1607, 1608, 1608, 1609, 1609,
++	1610, 1610, 1611, 1611, 1612, 1612, 1613, 1613, 1614, 1615, 1615, 1616, 1617, 1617, 1618, 1618,
++	1619, 1619, 1620, 1620, 1621, 1621, 1622, 1622, 1623, 1624, 1625, 1626, 1627, 1627, 1628, 1628,
++	1629, 1629, 1630, 1630, 1631, 1631, 1632, 1632, 1633, 1633, 1634, 1634, 1635, 1635, 1636, 1636,
++	1637, 1638, 1638, 1639, 1640, 1640, 1641, 1641, 1642, 1642, 1643, 1643, 1644, 1644, 1645, 1645,
++	1646, 1647, 1647, 1648, 1648, 1649, 1649, 1650, 1650, 1651, 1651, 1652, 1653, 1653, 1654, 1654,
++	1655, 1656, 1656, 1657, 1657, 1658, 1658, 1659, 1659, 1660, 1660, 1661, 1662, 1662, 1663, 1663,
++	1664, 1664, 1664, 1665, 1665, 1665, 1666, 1666, 1667, 1667, 1668, 1668, 1669, 1669, 1670, 1670,
++	1671, 1671, 1672, 1672, 1673, 1673, 1674, 1674, 1675, 1675, 1676, 1676, 1676, 1677, 1677, 1678,
++	1678, 1679, 1679, 1679, 1680, 1680, 1681, 1681, 1682, 1682, 1683, 1683, 1684, 1684, 1685, 1685,
++	1686, 1686, 1686, 1686, 1687, 1687, 1687, 1688, 1688, 1689, 1689, 1690, 1690, 1691, 1692, 1693,
++	1693, 1694, 1694, 1695, 1695, 1696, 1696, 1697, 1697, 1698, 1698, 1699, 1699, 1700, 1700, 1701,
++	1701, 1701, 1702, 1702, 1702, 1703, 1703, 1704, 1704, 1705, 1705, 1706, 1706, 1707, 1707, 1708,
++	1708, 1709, 1709, 1710, 1710, 1710, 1711, 1711, 1711, 1712, 1712, 1713, 1713, 1714, 1714, 1715,
++	1715, 1716, 1716, 1717, 1717, 1718, 1718, 1719, 1719, 1720, 1720, 1721, 1721, 1722, 1722, 1723,
++	1723, 1724, 1724, 1724, 1724, 1725, 1725, 1725, 1726, 1726, 1726, 1727, 1727, 1728, 1728, 1729,
++	1729, 1730, 1730, 1730, 1731, 1731, 1732, 1732, 1732, 1733, 1733, 1733, 1734, 1734, 1734, 1735,
++	1735, 1736, 1736, 1736, 1736, 1737, 1737, 1738, 1738, 1739, 1739, 1739, 1740, 1740, 1740, 1741,
++	1741, 1741, 1742, 1742, 1743, 1743, 1743, 1744, 1744, 1744, 1745, 1745, 1746, 1747, 1747, 1748,
++	1748, 1749, 1749, 1749, 1750, 1750, 1751, 1751, 1751, 1752, 1752, 1752, 1752, 1753, 1753, 1754,
++	1754, 1755, 1755, 1756, 1756, 1756, 1757, 1757, 1757, 1758, 1758, 1759, 1759, 1760, 1760, 1761,
++	1761, 1761, 1762, 1762, 1762, 1763, 1763, 1763, 1764, 1764, 1765, 1765, 1765, 1766, 1766, 1766,
++	1766, 1767, 1767, 1767, 1767, 1768, 1768, 1769, 1769, 1770, 1770, 1770, 1771, 1771, 1771, 1772,
++	1772, 1772, 1773, 1773, 1773, 1774, 1774, 1775, 1775, 1776, 1776, 1776, 1776, 1777, 1777, 1777,
++	1778, 1778, 1778, 1779, 1779, 1779, 1780, 1780, 1781, 1781, 1782, 1782, 1782, 1783, 1783, 1784,
++	1784, 1784, 1785, 1785, 1786, 1786, 1787, 1787, 1788, 1788, 1789, 1789, 1789, 1789, 1790, 1790,
++	1791, 1791, 1792, 1792, 1792, 1792, 1793, 1793, 1793, 1793, 1794, 1794, 1794, 1794, 1795, 1795,
++	1796, 1796, 1796, 1797, 1797, 1798, 1798, 1799, 1799, 1799, 1800, 1800, 1800, 1800, 1801, 1801,
++	1801, 1801, 1802, 1802, 1802, 1803, 1803, 1804, 1804, 1804, 1805, 1805, 1805, 1805, 1806, 1806,
++	1806, 1806, 1807, 1807, 1807, 1807, 1808, 1808, 1809, 1809, 1810, 1810, 1810, 1810, 1811, 1811,
++	1811, 1811, 1812, 1812, 1813, 1813, 1814, 1814, 1814, 1814, 1815, 1815, 1815, 1815, 1815, 1815,
++	1816, 1816, 1816, 1816, 1816, 1816, 1816, 1816, 1816, 1816, 1817, 1817, 1817, 1817, 1818, 1818,
++	1818, 1818, 1819, 1819, 1819, 1819, 1820, 1820, 1820, 1820, 1821, 1821, 1822, 1822, 1822, 1823,
++	1823, 1823, 1824, 1824, 1824, 1824, 1825, 1825, 1825, 1825, 1826, 1826, 1826, 1826, 1827, 1827,
++	1828, 1828, 1829, 1829, 1829, 1829, 1830, 1830, 1830, 1831, 1831, 1832, 1832, 1832, 1833, 1833,
++	1833, 1833, 1834, 1834, 1834, 1835, 1835, 1835, 1836, 1836, 1837, 1837, 1837, 1837, 1838, 1838,
++	1838, 1838, 1839, 1839, 1840, 1840, 1841, 1841, 1841, 1841, 1842, 1842, 1842, 1842, 1843, 1843,
++	1843, 1843, 1844, 1844, 1845, 1845, 1846, 1846, 1846, 1846, 1847, 1847, 1847, 1848, 1848, 1849,
++	1849, 1849, 1850, 1850, 1850, 1850, 1850, 1851, 1851, 1851, 1851, 1852, 1852, 1852, 1853, 1853,
++	1854, 1854, 1854, 1855, 1855, 1855, 1855, 1856, 1856, 1856, 1856, 1857, 1857, 1857, 1857, 1858,
++	1858, 1858, 1858, 1859, 1859, 1859, 1859, 1860, 1860, 1861, 1861, 1862, 1862, 1862, 1862, 1863,
++	1863, 1863, 1863, 1864, 1864, 1864, 1864, 1865, 1865, 1865, 1865, 1866, 1866, 1866, 1866, 1867,
++	1867, 1867, 1867, 1868, 1868, 1868, 1868, 1869, 1869, 1869, 1869, 1870, 1870, 1870, 1870, 1871,
++	1871, 1871, 1871, 1872, 1872, 1873, 1873, 1874, 1874, 1874, 1874, 1875, 1875, 1875, 1875, 1876,
++	1876, 1876, 1876, 1877, 1877, 1877, 1877, 1878, 1878, 1878, 1878, 1879, 1879, 1880, 1880, 1881,
++	1881, 1881, 1881, 1882, 1882, 1882, 1882, 1883, 1883, 1883, 1883, 1884, 1884, 1884, 1884, 1885,
++	1885, 1885, 1885, 1886, 1886, 1886, 1886, 1887, 1887, 1887, 1887, 1888, 1888, 1888, 1888, 1889,
++	1889, 1889, 1889, 1890, 1890, 1890, 1890, 1891, 1891, 1891, 1891, 1892, 1892, 1892, 1893, 1893,
++	1893, 1894, 1894, 1895, 1895, 1895, 1895, 1896, 1896, 1896, 1896, 1897, 1897, 1897, 1897, 1898,
++	1898, 1898, 1898, 1899, 1899, 1899, 1899, 1900, 1900, 1900, 1900, 1901, 1901, 1901, 1901, 1902,
++	1902, 1902, 1902, 1903, 1903, 1903, 1904, 1904, 1904, 1905, 1905, 1906, 1906, 1906, 1906, 1907,
++	1907, 1907, 1907, 1908, 1908, 1908, 1908, 1909, 1909, 1909, 1909, 1910, 1910, 1910, 1910, 1911,
++	1911, 1911, 1912, 1912, 1913, 1913, 1913, 1914, 1914, 1914, 1914, 1914, 1915, 1915, 1915, 1915,
++	1916, 1916, 1916, 1916, 1917, 1917, 1917, 1917, 1918, 1918, 1918, 1918, 1919, 1919, 1919, 1919,
++	1920, 1920, 1920, 1920, 1921, 1921, 1921, 1921, 1922, 1922, 1922, 1922, 1923, 1923, 1923, 1923,
++	1924, 1924, 1924, 1924, 1925, 1925, 1925, 1925, 1925, 1925, 1925, 1925, 1926, 1926, 1926, 1926,
++	1927, 1927, 1927, 1927, 1928, 1928, 1928, 1928, 1929, 1929, 1929, 1929, 1930, 1930, 1930, 1930,
++	1931, 1931, 1931, 1931, 1932, 1932, 1932, 1932, 1933, 1933, 1933, 1933, 1934, 1934, 1934, 1934,
++	1935, 1935, 1935, 1935, 1935, 1935, 1935, 1935, 1936, 1936, 1936, 1936, 1937, 1937, 1937, 1937,
++	1938, 1938, 1938, 1939, 1939, 1939, 1939, 1939, 1940, 1940, 1940, 1940, 1941, 1941, 1941, 1941,
++	1942, 1942, 1942, 1942, 1943, 1943, 1943, 1943, 1944, 1944, 1944, 1944, 1945, 1945, 1945, 1945,
++	1946, 1946, 1946, 1946, 1947, 1947, 1947, 1947, 1948, 1948, 1948, 1948, 1949, 1949, 1949, 1949,
++	1950, 1950, 1950, 1950, 1950, 1950, 1950, 1950, 1951, 1951, 1951, 1951, 1952, 1952, 1952, 1952,
++	1952, 1952, 1952, 1952, 1953, 1953, 1953, 1953, 1954, 1954, 1954, 1954, 1955, 1955, 1955, 1955,
++	1956, 1956, 1956, 1956, 1957, 1957, 1957, 1957, 1958, 1958, 1958, 1958, 1959, 1959, 1959, 1959,
++	1960, 1960, 1960, 1960, 1961, 1961, 1961, 1961, 1962, 1962, 1962, 1962, 1962, 1962, 1962, 1962,
++	1963, 1963, 1963, 1963, 1964, 1964, 1964, 1964, 1965, 1965, 1965, 1965, 1965, 1966, 1966, 1966,
++	1966, 1967, 1967, 1967, 1967, 1968, 1968, 1968, 1968, 1969, 1969, 1969, 1969, 1970, 1970, 1970,
++	1970, 1971, 1971, 1971, 1971, 1972, 1972, 1972, 1972, 1973, 1973, 1973, 1973, 1974, 1974, 1974,
++	1974, 1975, 1975, 1975, 1975, 1976, 1976, 1976, 1976, 1977, 1977, 1977, 1977, 1978, 1978, 1978,
++	1978, 1979, 1979, 1979, 1979, 1980, 1980, 1980, 1980, 1981, 1981, 1981, 1981, 1982, 1982, 1982,
++	1982, 1983, 1983, 1983, 1983, 1983, 1983, 1983, 1983, 1984, 1984, 1984, 1984, 1985, 1985, 1985,
++	1985, 1986, 1986, 1986, 1986, 1986, 1986, 1986, 1986, 1987, 1987, 1987, 1987, 1988, 1988, 1988,
++	1988, 1989, 1989, 1989, 1989, 1989, 1989, 1989, 1989, 1990, 1990, 1990, 1990, 1991, 1991, 1991,
++	1991, 1992, 1992, 1992, 1992, 1993, 1993, 1993, 1993, 1993, 1993, 1993, 1993, 1993, 1993, 1993,
++	1993, 1995, 1995, 1995, 1995, 1996, 1996, 1996, 1996, 1996, 1996, 1996, 1996, 1997, 1997, 1997,
++	1997, 1998, 1998, 1998, 1998, 1999, 1999, 1999, 1999, 1999, 1999, 1999, 1999, 2000, 2000, 2000,
++	2000, 2001, 2001, 2001, 2001, 2002, 2002, 2002, 2002, 2002, 2002, 2002, 2002, 2003, 2003, 2003,
++	2003, 2004, 2004, 2004, 2004, 2004, 2004, 2004, 2004, 2005, 2005, 2005, 2005, 2006, 2006, 2006,
++	2006, 2006, 2007, 2007, 2007, 2008, 2008, 2008, 2008, 2008, 2008, 2008, 2008, 2009, 2009, 2009,
++	2009, 2010, 2010, 2010, 2010, 2011, 2011, 2011, 2011, 2011, 2011, 2011, 2011, 2011, 2012, 2012,
++	2012, 2012, 2013, 2013, 2013, 2013, 2014, 2014, 2014, 2014, 2015, 2015, 2015, 2015, 2015, 2015,
++	2015, 2015, 2016, 2016, 2016, 2016, 2017, 2017, 2017, 2017, 2018, 2018, 2018, 2018, 2019, 2019,
++	2019, 2019, 2019, 2019, 2019, 2019, 2020, 2020, 2020, 2020, 2021, 2021, 2021, 2021, 2021, 2021,
++	2021, 2021, 2022, 2022, 2022, 2022, 2023, 2023, 2023, 2023, 2024, 2024, 2024, 2024, 2025, 2025,
++	2025, 2025, 2026, 2026, 2026, 2026, 2027, 2027, 2027, 2027, 2027, 2027, 2027, 2027, 2028, 2028,
++	2028, 2028, 2029, 2029, 2029, 2029, 2029, 2029, 2029, 2029, 2030, 2030, 2030, 2030, 2031, 2031,
++	2031, 2031, 2032, 2032, 2032, 2032, 2032, 2032, 2033, 2033, 2033, 2033, 2033, 2033, 2034, 2034,
++	2034, 2034, 2035, 2035, 2035, 2035, 2036, 2036, 2036, 2036, 2037, 2037, 2037, 2037, 2037, 2037,
++	2037, 2037, 2038, 2038, 2038, 2038, 2039, 2039, 2039, 2039, 2039, 2040, 2040, 2040, 2040, 2040,
++	2040, 2041, 2041, 2041, 2041, 2041, 2042, 2042, 2042, 2042, 2042, 2042, 2042, 2043, 2043, 2043,
++	2043, 2044, 2044, 2044, 2044, 2045, 2045, 2045, 2045, 2045, 2046, 2046, 2046, 2047, 2047, 2047,
++};
++
+ static int ktz8866_backlight_update_status(struct backlight_device *backlight_dev)
+ {
+ 	struct ktz8866 *ktz = bl_get_data(backlight_dev);
+@@ -81,7 +219,10 @@ static int ktz8866_backlight_update_status(struct backlight_device *backlight_de
+ 		ktz->led_on = false;
+ 	}
+ 
+-	/* Set brightness */
++	/* Set brightness (vendor curve, clamp to the table size) */
++	if (brightness >= ARRAY_SIZE(ktz8866_bl_level_remap))
++		brightness = ARRAY_SIZE(ktz8866_bl_level_remap) - 1;
++	brightness = ktz8866_bl_level_remap[brightness];
+ 	ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
+ 	ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
+ 
+@@ -93,10 +234,23 @@ static const struct backlight_ops ktz8866_backlight_ops = {
+ 	.update_status = ktz8866_backlight_update_status,
+ };
+ 
++
+ static void ktz8866_init(struct ktz8866 *ktz)
+ {
+ 	unsigned int val = 0;
+ 
++	/*
++	 * Match the vendor configuration for this panel.
++	 * BL_CFG1: OVP 26.4 V + exponential brightness mapping.  Upstream
++	 * never wrote this register, leaving the chip on its reset value -
++	 * with an OVP below what the LED strings need, the boost converter
++	 * hiccups periodically and the backlight shows a slow, even
++	 * brightness ripple (most visible at 60 Hz).
++	 * PWM_RAMP_TIME / full-scale current: vendor sets 23 mA here.
++	 */
++	ktz8866_write(ktz, BL_CFG1, 0x33);
++	ktz8866_write(ktz, PWM_RAMP_TIME, 0xB1);
++
+ 	if (!of_property_read_u32(ktz->client->dev.of_node, "current-num-sinks", &val))
+ 		ktz8866_write(ktz, BL_EN, BIT(val) - 1);
+ 	else

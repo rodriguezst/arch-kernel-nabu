@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:06:39 +0530
+Subject: [PATCH] media: iris: honour the VP9 DPB minimum for legacy VPU5
+ capture buffers
+
+Legacy VPU5 firmware (SM8150) rejects VP9 sessions whose client-visible
+OUTPUT2/capture buffer count is below the DPB hold count (11). The
+split-mode path clamps the minimum to 4, and the driver only publishes
+V4L2_CID_MIN_BUFFERS_FOR_CAPTURE after the reconfig event, so clients
+that query the control during format negotiation (for example
+GStreamer's v4l2vp9dec) allocate 5 buffers and the firmware fails
+HFI_CMD_SESSION_SET_PROPERTY with HFI_ERR_SESSION_BUFFERCOUNT_TOOSMALL,
+followed by a fatal sys error.
+
+- iris_vpu_buffer.c: on legacy VPU5 return the full firmware minimum for
+  VP9 instead of min(4, fw_min_count), both before and after the reconfig
+  event, and use VP9_GEN1_MIN_DPB_COUNT as the pre-firmware floor.
+
+- iris_vdec.c: publish the codec-derived minimum from both S_FMT
+  branches by updating V4L2_CID_MIN_BUFFERS_FOR_CAPTURE and
+  dst_q->min_reqbufs_allocation, so REQBUFS is raised to the firmware
+  minimum even before streaming starts.
+
+- iris_buffer.c: NULL-check the m2m context and queues in
+  iris_vb2_queue_error(). A firmware error arriving after userspace
+  closed the instance dereferenced NULL and killed the iris IRQ thread,
+  which previously hung suspend.
+
+Verified on SM8150: the control reports 11, REQBUFS(5) becomes 11, and
+VP9 decodes at 320x240 and 640x360 across repeated sessions with no
+firmware errors. H.264/HEVC paths are unchanged.
+
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ .../media/platform/qcom/iris/iris_buffer.c    | 11 ++++++--
+ drivers/media/platform/qcom/iris/iris_vdec.c  | 25 +++++++++++++++++++
+ .../platform/qcom/iris/iris_vpu_buffer.c      | 12 +++++++--
+ 3 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.c b/drivers/media/platform/qcom/iris/iris_buffer.c
+index cec20368a401..52e5047c20f6 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -848,10 +848,17 @@ void iris_vb2_queue_error(struct iris_inst *inst)
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+ 	struct vb2_queue *q;
+ 
++	/* Late firmware errors can arrive after userspace closed the instance. */
++	if (!m2m_ctx)
++		return;
++
+ 	q = v4l2_m2m_get_src_vq(m2m_ctx);
+-	vb2_queue_error(q);
++	if (q)
++		vb2_queue_error(q);
++
+ 	q = v4l2_m2m_get_dst_vq(m2m_ctx);
+-	vb2_queue_error(q);
++	if (q)
++		vb2_queue_error(q);
+ }
+ 
+ static struct vb2_v4l2_buffer *
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.c b/drivers/media/platform/qcom/iris/iris_vdec.c
+index 2848d57855ba..fd26f43f8dad 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -195,6 +195,27 @@ int iris_vdec_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
+ 	return 0;
+ }
+ 
++static void iris_vdec_update_min_buffers(struct iris_inst *inst)
++{
++	struct vb2_queue *dst_q;
++	struct v4l2_ctrl *ctrl;
++
++	/*
++	 * Userspace negotiates the capture queue (and queries
++	 * V4L2_CID_MIN_BUFFERS_FOR_CAPTURE) before streaming starts, long
++	 * before firmware reports its buffer requirements.  Publish the
++	 * codec-derived minimum as soon as the format is known so the
++	 * capture queue is allocated with enough buffers.
++	 */
++	ctrl = v4l2_ctrl_find(&inst->ctrl_handler,
++			      V4L2_CID_MIN_BUFFERS_FOR_CAPTURE);
++	if (ctrl)
++		v4l2_ctrl_s_ctrl(ctrl, inst->buffers[BUF_OUTPUT].min_count);
++
++	dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
++	dst_q->min_reqbufs_allocation = inst->buffers[BUF_OUTPUT].min_count;
++}
++
+ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
+ {
+ 	struct v4l2_format *fmt, *output_fmt;
+@@ -255,6 +276,8 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
+ 		inst->crop.top = 0;
+ 		inst->crop.width = f->fmt.pix_mp.width;
+ 		inst->crop.height = f->fmt.pix_mp.height;
++
++		iris_vdec_update_min_buffers(inst);
+ 		break;
+ 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+ 		if (!check_format(inst, f->fmt.pix_mp.pixelformat, f->type))
+@@ -294,6 +317,8 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
+ 		inst->crop.width = f->fmt.pix_mp.width;
+ 		inst->crop.height = f->fmt.pix_mp.height;
+ 		inst->capture_format_changed = true;
++
++		iris_vdec_update_min_buffers(inst);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+index 10ed8343a089..717db1562941 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+@@ -2056,7 +2056,14 @@ static int output_min_count(struct iris_inst *inst)
+ 
+ 	/* fw_min_count > 0 indicates reconfig event has already arrived */
+ 	if (inst->fw_min_count) {
+-		if (iris_split_mode_enabled(inst) &&
++		/*
++		 * Legacy VPU5 firmware requires the client-visible OUTPUT2
++		 * count to reach the DPB hold count (11 for VP9 on SM8150);
++		 * only newer firmware can keep OUTPUT2 at the split-mode
++		 * minimum of 4.
++		 */
++		if (!inst->core->iris_platform_data->legacy_vpu5 &&
++		    iris_split_mode_enabled(inst) &&
+ 		    (inst->codec == V4L2_PIX_FMT_VP9 ||
+ 		     inst->codec == V4L2_PIX_FMT_AV1))
+ 			return min_t(u32, 4, inst->fw_min_count);
+@@ -2065,7 +2072,8 @@ static int output_min_count(struct iris_inst *inst)
+ 	}
+ 
+ 	if (inst->codec == V4L2_PIX_FMT_VP9)
+-		output_min_count = 9;
++		output_min_count = inst->core->iris_platform_data->legacy_vpu5 ?
++				   VP9_GEN1_MIN_DPB_COUNT : 9;
+ 	else if (inst->codec == V4L2_PIX_FMT_AV1)
+ 		output_min_count = 11;
+ 

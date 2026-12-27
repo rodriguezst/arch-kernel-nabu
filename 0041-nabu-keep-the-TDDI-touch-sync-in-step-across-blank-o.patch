@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LilFishyChan <xiaomeng200404@gmail.com>
+Date: Thu, 5 Nov 2026 11:10:06 +0800
+Subject: [PATCH] nabu: keep the TDDI touch sync in step across blank on 60Hz
+
+The NT36523 loses page 0x2A / reg 0x23 whenever it is powered down or
+reset on blank.  Vendor re-sends the pen-rate command set from
+dsi_panel_post_enable() on *every* panel enable; mainline only sent it
+from the dfps commit path, so a 60Hz session that blanked once came back
+with the display at 60Hz but the touch sync still at the 120Hz default.
+The touch firmware then reset itself (0xFD storm), tripped the WDT
+recovery, and the firmware reflash raced the next blank - leaving the
+panel without touch until the following wake.
+
+- panel: add nabu_sync_pen_direct() (plain dual DCS writes, no VFP
+  scheduler since the video engine is not running yet) and call it at the
+  end of the nabu init sequence with the rate the controller is actually
+  programmed for.  This is the vendor's post-enable re-apply.
+- msm_kms: export msm_dsi_host_dfps_get_fps() so the panel can ask.
+- dsi_manager: a same-rate request now re-applies the sync-pen instead of
+  returning early, giving a way to restore 0x23 without a full switch.
+- nt36523: only parse pen reports while the pen device is enabled
+  (vendor gates this on pen_input_dev_enable), rate-limit the unknown
+  format message, and keep the WDT recovery path from reflashing the
+  firmware while the panel is blanking (that is what left the chip in
+  its bootloader with golden CRC 0).
+- nt36523: drop the dead "close pen on suspend" block - bTouchIsAwake is
+  already cleared, so it only logged and returned.
+
+Verified: 60Hz + five blank/unblank cycles -> no "Recover for fw reset",
+no "Download Firmware failed", sync-pen re-applied at 60Hz every time,
+touch working throughout.
+---
+ drivers/gpu/drm/msm/dsi/dsi_manager.c         | 13 +++-
+ drivers/gpu/drm/msm/msm_kms.h                 |  2 +
+ drivers/gpu/drm/panel/panel-novatek-nt36523.c | 60 +++++++++++++++++++
+ drivers/input/touchscreen/nt36523/nt36xxx.c   | 30 +++++-----
+ drivers/input/touchscreen/nt36523/nt36xxx.h   |  3 +
+ 5 files changed, 92 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+index 437a05d7ffdb..bca63fee9d3d 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -798,9 +798,20 @@ u32 msm_dsi_manager_dfps_commit_apply(struct drm_device *dev, u32 fps)
+ 		dsi_mgr_get_other_dsi(msm_dsim_glb.master_dsi_link_id) : NULL;
+ 
+ 	cur_fps = msm_dsi_host_dfps_get_fps(master->host);
+-	if (!cur_fps || cur_fps == fps)
++	if (!cur_fps)
+ 		return 0;
+ 
++	if (cur_fps == fps) {
++		/*
++		 * Same rate: no timing change, but re-apply the touch sync
++		 * page anyway.  The DDIC forgets page 0x2A / reg 0x23 when it
++		 * is powered down on blank; echoing the current rate is the
++		 * cheapest way to put it back without a full dfps switch.
++		 */
++		msm_dsi_manager_dfps_pen(dev, fps);
++		return 0;
++	}
++
+ 	msm_dsi_manager_dfps_apply(master, slave, fps, cur_fps);
+ 
+ 	return fps;
+diff --git a/drivers/gpu/drm/msm/msm_kms.h b/drivers/gpu/drm/msm/msm_kms.h
+index fd624c146a24..a4708355ddb1 100644
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -285,6 +285,8 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
+ 
+ /* applied from msm_atomic_commit_tail() while the commit holds the locks */
+ u32 msm_dsi_manager_dfps_commit_apply(struct drm_device *dev, u32 fps);
++/* refresh rate the DSI controller is currently programmed for */
++u32 msm_dsi_host_dfps_get_fps(struct mipi_dsi_host *host);
+ void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps);
+ void msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps);
+ 
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36523.c b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+index 4c478be2e1b3..2714137d4d94 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+@@ -152,6 +152,58 @@ static int nabu_sync_pen_fps(u32 fps)
+ 	return ret;
+ }
+ 
++/*
++ * Re-apply the touch sync period without going through the VFP scheduler.
++ * Called from the panel init sequence, where the video engine is not running
++ * yet, so the batch path (which waits for an INTF scan line) would only burn
++ * its guard timeout.
++ *
++ * Vendor does exactly this from dsi_panel_post_enable() on every panel
++ * enable: the DDIC loses page 0x2A / reg 0x23 whenever it is powered down or
++ * reset on blank.  Without the re-apply a 60Hz session that blanks once comes
++ * back with the display at 60Hz but the touch sync at the 120Hz default, and
++ * the NT36523 firmware resets itself (0xFD storm -> Recover for fw reset ->
++ * firmware download races the next blank -> dead touch until the next wake).
++ */
++static int nabu_sync_pen_direct(u32 fps)
++{
++	struct panel_info *pinfo = nabu_sync_panel;
++	struct mipi_dsi_device *dsi0, *dsi1;
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
++	u8 rate;
++
++	if (!pinfo || !pinfo->dsi[0])
++		return -ENODEV;
++
++	if (fps != 120 && fps != 60)
++		fps = 120;
++
++	dsi0 = pinfo->dsi[0];
++	dsi1 = pinfo->dsi[1];
++	rate = (fps == 120) ? 0x0d : 0x0c;
++
++	u8 page[2] = { 0xff, 0x2a };
++	u8 rate_buf[2] = { 0x23, rate };
++	u8 restore[2] = { 0xff, 0x10 };
++
++	dsi_ctx.dsi = dsi0;
++	mipi_dsi_dual_dcs_write_buffer_multi(&dsi_ctx, dsi0, dsi1, page,
++					     ARRAY_SIZE(page));
++	mipi_dsi_dual_dcs_write_buffer_multi(&dsi_ctx, dsi0, dsi1, rate_buf,
++					     ARRAY_SIZE(rate_buf));
++	usleep_range(1000, 1100);
++	mipi_dsi_dual_dcs_write_buffer_multi(&dsi_ctx, dsi0, dsi1, restore,
++					     ARRAY_SIZE(restore));
++
++	if (dsi_ctx.accum_err)
++		dev_warn(&dsi0->dev, "sync-pen reapply (%u Hz) failed: %d\n",
++			 fps, dsi_ctx.accum_err);
++	else
++		dev_info(&dsi0->dev, "sync-pen reapplied for %u Hz after init\n", fps);
++
++	return dsi_ctx.accum_err;
++}
++
+ static int elish_boe_init_sequence(struct panel_info *pinfo)
+ {
+ 	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
+@@ -777,6 +829,14 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
+ 	msleep(120);
+ 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x53, 0x2c);
+ 
++	/*
++	 * The DDIC was power-cycled and reset for this enable, so its touch
++	 * sync page (0x2A / 0x23) is back at the 120Hz default.  Re-apply the
++	 * rate the controller is actually running at (vendor does the same
++	 * from dsi_panel_post_enable on every enable).
++	 */
++	nabu_sync_pen_direct(msm_dsi_host_dfps_get_fps(dsi0->host));
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 1e7a91c115de..6a3eaac1cdcd 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -785,6 +785,17 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 	/* ESD protect by WDT */
+ 	if (nvt_wdt_fw_recovery(buf)) {
+ 		NVT_ERR("Recover for fw reset, %02X\n", buf[1]);
++
++		/*
++		 * Do not reflash while the panel is blanking.  The download
++		 * writes the MCU SRAM and needs the TDDI powered; a blank in
++		 * the middle leaves the chip in its bootloader with
++		 * golden CRC = 0, and it stays dead until the next resume.
++		 * The next unblank runs a full firmware download anyway.
++		 */
++		if (!bTouchIsAwake)
++			return IRQ_HANDLED;
++
+ 		if (buf[1] == 0xFD) {
+ 			NVT_ERR("Dump FW history:\n");
+ 			nvt_dump_fw_history();
+@@ -859,7 +870,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 
+ 	input_sync(ts->input_dev);
+ 
+-	if (!ts->pen_support)
++	if (!ts->pen_support || !ts->pen_input_dev_enable)
+ 		return IRQ_HANDLED;
+ 
+ 	// parse and handle pen report
+@@ -907,7 +918,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 		} else if (pen_format_id == 0xF0) {
+ 			// report Pen ID
+ 		} else {
+-			NVT_ERR("Unknown pen format id!\n");
++			NVT_ERR_RL("Unknown pen format id!\n");
+ 			release_pen_event();
+ 		}
+ 	} else {
+@@ -943,6 +954,8 @@ static int32_t disable_pen_input_device(bool disable)
+ 		goto nvt_set_pen_enable_out;
+ 	}
+ 
++	ts->pen_input_dev_enable = !disable;
++
+ 	msleep(35);
+ 
+ 	//---set xdata index to EVENT BUF ADDR---
+@@ -1391,19 +1404,6 @@ static int32_t nvt_ts_suspend(struct device *dev)
+ 
+ 	bTouchIsAwake = 0;
+ 
+-	/*
+-	 * Close the pen input device before the IC goes to sleep, matching the
+-	 * vendor driver.  Without this the pen path can still be reporting
+-	 * while the IC is entering deep sleep, and the WDT recovery counter
+-	 * then trips on the way down - a firmware reflash that lands during
+-	 * blanking and fails, leaving the panel without a working touch IC
+-	 * until the next resume.
+-	 */
+-	if (ts->pen_input_dev) {
+-		NVT_LOG("if enable pen,will close it\n");
+-		disable_pen_input_device(true);
+-	}
+-
+ 	if (ts->db_wakeup) {
+ 		/*---write command to enter "wakeup gesture mode"---*/
+ 		/*DoubleClick wakeup CMD was sent by display to meet timing*/
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.h b/drivers/input/touchscreen/nt36523/nt36xxx.h
+index 9dd23be9a408..b4b8f16e9958 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.h
+@@ -40,6 +40,8 @@
+ 	pr_info("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
+ #define NVT_ERR(fmt, args...) \
+ 	pr_err("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
++#define NVT_ERR_RL(fmt, args...) \
++	pr_err_ratelimited("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
+ 
+ //---Input device info.---
+ #define NVT_TS_NAME "NVTCapacitiveTouchScreen"
+@@ -94,6 +96,7 @@ struct nvt_ts_data {
+ 	int gesture_command_delayed;
+ 	bool irq_enabled;
+ 	bool pen_support;
++	bool pen_input_dev_enable;
+ 	bool wgp_stylus;
+ 	bool dev_pm_suspend;
+ 	int8_t phys[32];

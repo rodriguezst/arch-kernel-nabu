@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 10:58:37 +0530
+Subject: [PATCH] media: iris: scope VP8 decode to SM8150 legacy VPU5
+
+Split iris_fmts_vpu2_legacy_dec[] for sm8150_data so VP8 is not
+advertised on milos, sc7280, or sm8250. Drop the extra +4096 page from
+hfi_buffer_line_vp8d() and update the Gen1 extradata comments/logs to
+mention VP8/VP9.
+
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ .../media/platform/qcom/iris/iris_hfi_gen1_command.c   | 10 +++++-----
+ drivers/media/platform/qcom/iris/iris_platform_vpu2.c  | 10 ++++++++--
+ drivers/media/platform/qcom/iris/iris_vpu_buffer.c     |  2 +-
+ 3 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+index 8473b610b593..59c51cd710d8 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+@@ -296,11 +296,11 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
+ 		return ret;
+ 
+ 	/*
+-	 * Venus Gen1 firmware (SM8150/SM8250) sets bRequiresExtradata=1 for VP9
+-	 * in vpxDec_Initialize().  vDec_FillThisBuffer() checks:
++	 * Venus Gen1 firmware (SM8150/SM8250) sets bRequiresExtradata=1 for
++	 * VP8/VP9 in vpxDec_Initialize().  vDec_FillThisBuffer() checks:
+ 	 *   cmp extradata_buffer, bRequiresExtradata  (1)
+ 	 *   bcc -> "Buffer validation failed"
+-	 * so every HFI_CMD_SESSION_FILL_BUFFER for VP9 must carry a valid,
++	 * so every HFI_CMD_SESSION_FILL_BUFFER for VP8/VP9 must carry a valid,
+ 	 * 4096-aligned DMA address.  Allocate a 16 KB coherent buffer now and
+ 	 * keep it alive for the entire session.
+ 	 */
+@@ -314,13 +314,13 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
+ 						   &inst->extradata_da, GFP_KERNEL);
+ 			if (!inst->extradata_kvaddr) {
+ 				dev_err(inst->core->dev,
+-					"Iris1: failed to alloc VP9 extradata buffer\n");
++					"Iris1: failed to alloc VP8/VP9 extradata buffer\n");
+ 				inst->extradata_da   = 0;
+ 				inst->extradata_size = 0;
+ 				return -ENOMEM;
+ 			}
+ 			dev_dbg(inst->core->dev,
+-				"Iris1: VP9 extradata buf da=%pad size=%zu\n",
++				"Iris1: VP8/VP9 extradata buf da=%pad size=%zu\n",
+ 				&inst->extradata_da, inst->extradata_size);
+ 		}
+ 	}
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_vpu2.c b/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
+index 66803164273c..427b6d780388 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
++++ b/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
+@@ -37,6 +37,12 @@ static const struct iris_firmware_desc iris_vpu20_p4_gen1_desc = {
+ };
+ 
+ static const u32 iris_fmts_vpu2_dec[] = {
++	V4L2_PIX_FMT_H264,
++	V4L2_PIX_FMT_HEVC,
++	V4L2_PIX_FMT_VP9,
++};
++
++static const u32 iris_fmts_vpu2_legacy_dec[] = {
+ 	V4L2_PIX_FMT_H264,
+ 	V4L2_PIX_FMT_HEVC,
+ 	V4L2_PIX_FMT_VP8,
+@@ -147,8 +153,8 @@ const struct iris_platform_data sm8150_data = {
+ 	.opp_clk_tbl = sm8150_opp_clk_table,
+ 	/* Upper bound of DMA address range */
+ 	.dma_mask = 0xe0000000 - 1,
+-	.inst_iris_fmts = iris_fmts_vpu2_dec,
+-	.inst_iris_fmts_size = ARRAY_SIZE(iris_fmts_vpu2_dec),
++	.inst_iris_fmts = iris_fmts_vpu2_legacy_dec,
++	.inst_iris_fmts_size = ARRAY_SIZE(iris_fmts_vpu2_legacy_dec),
+ 	.inst_caps = &platform_inst_cap_vpu2,
+ 	.tz_cp_config_data = tz_cp_config_vpu2,
+ 	.tz_cp_config_data_size = ARRAY_SIZE(tz_cp_config_vpu2),
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+index 3e9275058a87..72935880cabe 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+@@ -542,7 +542,7 @@ u32 hfi_buffer_line_vp8d(u32 frame_width, u32 frame_height, bool is_opb, u32 num
+ 	if (is_opb)
+ 		vpss_lb_size = size_vpss_lb(frame_width, frame_height);
+ 
+-	return _lb_size + vpss_lb_size + 4096;
++	return _lb_size + vpss_lb_size;
+ }
+ 
+ static inline

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LilFishyChan <xiaomeng200404@gmail.com>
+Date: Tue, 3 Nov 2026 16:42:39 +0800
+Subject: [PATCH] nabu: q6asm: audio tweak
+
+Carry over the in-tree audio adjustment that was sitting uncommitted.
+---
+ sound/soc/qcom/qdsp6/q6asm.c | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+index 8d7ac9311041..89f932a421ef 100644
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -656,12 +656,10 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 				goto done;
+ 			}
+ 			break;
+-		case ASM_DATA_CMD_READ_V2:
+ 		case ASM_DATA_CMD_EOS:
+-			/* Asynchronous data commands; status 0xa (ADSP_ENOTREADY)
+-			 * is normal while stream is preparing before RUN.
+-			 */
+-			ret = 0;
++		case ASM_DATA_CMD_READ_V2:
++		case ASM_DATA_CMD_WRITE_V2:
++			/* response as result of close stream */
+ 			goto done;
+ 		default:
+ 			dev_err(ac->dev, "command[0x%x] not expecting rsp\n",

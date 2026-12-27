@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 13:07:56 +0530
+Subject: [PATCH] power: supply: ln8000: return USB input current instead of
+ battery current
+
+LN8000 is a 2:1 switched-capacitor direct charge pump where battery
+charging current is 2 * IIN. In qcom_bms, ln8000_charger_ops supplies
+telemetry for the USB input power supply (qcom-usb). Returning iin * 2
+caused the reported USB input current to be double the actual draw from
+the wall charger, resulting in 2x inflated wall power calculations.
+---
+ drivers/power/supply/qcom_bms/ln8000_charger.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_bms/ln8000_charger.c b/drivers/power/supply/qcom_bms/ln8000_charger.c
+index 06290248aa53..4bd28df62989 100644
+--- a/drivers/power/supply/qcom_bms/ln8000_charger.c
++++ b/drivers/power/supply/qcom_bms/ln8000_charger.c
+@@ -696,7 +696,12 @@ static int ln8000_get_current_now(void *priv, int *val)
+ 		return ret;
+ 	}
+ 
+-	*val = iin * 2;
++	/*
++	 * Return true USB input current (IIN).
++	 * Note: ln8000 is a 2:1 charge pump so battery charging current
++	 * is iin * 2, but this psy represents the USB input power supply.
++	 */
++	*val = iin;
+ 	return 0;
+ }
+ 

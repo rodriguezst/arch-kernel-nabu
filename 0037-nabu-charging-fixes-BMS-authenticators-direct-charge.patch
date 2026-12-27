@@ -1,0 +1,652 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LilFishyChan <xiaomeng200404@gmail.com>
+Date: Tue, 3 Nov 2026 16:42:39 +0800
+Subject: [PATCH] nabu: charging fixes (BMS authenticators + direct charge)
+
+- sm8150-xiaomi-nabu.dts: stop requiring authenticators that the DTS
+  never wires up (required-authenticators 3 -> 0).  With <3> the
+  authenticated mask stayed 0 forever, want_on never became true and
+  the LN8000 direct-charge path was never enabled.
+- qcom_bms: add the direct-charge state machine (full/discharging
+  detection from fg current, USBIN resume on plug-in, 5s cc-online
+  stickiness while direct charge switches, cutoff below 3.2V).
+- qcom_smb5, ln8000_charger: matching direct-charge plumbing.
+---
+ .../boot/dts/qcom/sm8150-xiaomi-nabu.dts      |  17 +-
+ .../power/supply/qcom_bms/ln8000_charger.c    |  38 +++-
+ drivers/power/supply/qcom_bms/qcom_bms.c      | 214 +++++++++++++++++-
+ drivers/power/supply/qcom_bms/qcom_smb5.c     | 166 ++++++++++++--
+ 4 files changed, 398 insertions(+), 37 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+index 22c3b8c8353b..0186fd969035 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+@@ -134,7 +134,22 @@ battery: battery {
+ 
+ 	qcom_bms: battery-manager {
+ 		compatible = "qcom,pm8150b-bms";
+-		qcom,required-authenticators = <3>;
++		/*
++		 * This used to be <3>: require both authenticators to pass before
++		 * charging is allowed. But the DTS references no
++		 * qcom,authenticator at all, so auth[].dev stays NULL,
++		 * authenticated_mask stays 0 and authenticated is never true --
++		 * the coordinator's want_on never becomes true and direct charge
++		 * (LN8000) is never enabled.
++		 *
++		 * That is exactly the all-night debugging picture: op_mode caching
++		 * SWITCHING (online reports true), zero real output, LN8000 ADC
++		 * frozen, and a 9 V/3 A charger delivering only the PMIC's
++		 * 1.875 A.
++		 *
++		 * Do not require an authenticator that is not configured.
++		 */
++		qcom,required-authenticators = <0>;
+ 		/* tcpm source psy (CC-driven attach/detach); powers direct-charge teardown */
+ 		qcom,tcpm-psy = <&pm8150b_typec>;
+ 		status = "okay";
+diff --git a/drivers/power/supply/qcom_bms/ln8000_charger.c b/drivers/power/supply/qcom_bms/ln8000_charger.c
+index 2edd63acb21f..06290248aa53 100644
+--- a/drivers/power/supply/qcom_bms/ln8000_charger.c
++++ b/drivers/power/supply/qcom_bms/ln8000_charger.c
+@@ -639,9 +639,27 @@ static int ln8000_enable_charging(struct ln8000_info *info, bool en)
+ 
+ static bool ln8000_has_fault(struct ln8000_info *info)
+ {
+-	return READ_ONCE(info->vbat_ov) || READ_ONCE(info->vbus_ov) ||
+-	       READ_ONCE(info->iin_oc) || READ_ONCE(info->tdie_fault) ||
+-	       READ_ONCE(info->wdt_fault);
++	struct ln8000_pdata *p = &info->pdata;
++	bool fault;
++
++	/*
++	 * Protections explicitly disabled in DT must not be armed again here.
++	 *
++	 * iin-ocp-disable only masks the IIN_OCP interrupt; it does not stop
++	 * the IIN_OC bit in the INT status register from being set. FAULT_INT
++	 * is not masked, so once it fires we land here and switch direct
++	 * charge off -- which makes iin-ocp-disable in the DTS useless: direct
++	 * charge is declared faulty and shut down as soon as the input current
++	 * wobbles, while op_mode still caches SWITCHING (online reports true)
++	 * with zero actual output.
++	 */
++	fault = READ_ONCE(info->vbat_ov) || READ_ONCE(info->vbus_ov) ||
++		READ_ONCE(info->tdie_fault) || READ_ONCE(info->wdt_fault);
++
++	if (!p->iin_ocp_disable && READ_ONCE(info->iin_oc))
++		fault = true;
++
++	return fault;
+ }
+ 
+ static int ln8000_get_status(void *priv, int *status)
+@@ -673,8 +691,10 @@ static int ln8000_get_current_now(void *priv, int *val)
+ 	int ret;
+ 
+ 	ret = ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &iin);
+-	if (ret < 0)
++	if (ret < 0) {
++		dev_info_ratelimited(info->dev, "IIN ADC read failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ 	*val = iin * 2;
+ 	return 0;
+@@ -703,10 +723,18 @@ static int ln8000_get_input_current_limit(void *priv, int *val)
+ static int ln8000_get_health(void *priv, int *val)
+ {
+ 	struct ln8000_info *info = priv;
++	struct ln8000_pdata *p = &info->pdata;
+ 
+ 	if (READ_ONCE(info->vbat_ov) || READ_ONCE(info->vbus_ov))
+ 		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+-	else if (READ_ONCE(info->iin_oc))
++	/*
++	 * iin_oc has to respect iin-ocp-disable as well: when the protection
++	 * is explicitly disabled in DT the status bit can still be set (only
++	 * the interrupt is masked). Reporting OVERCURRENT makes the coordinator
++	 * treat direct charge as unhealthy and never enable it, so the DTS
++	 * switch would do nothing.
++	 */
++	else if (!p->iin_ocp_disable && READ_ONCE(info->iin_oc))
+ 		*val = POWER_SUPPLY_HEALTH_OVERCURRENT;
+ 	else if (READ_ONCE(info->tdie_fault))
+ 		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+diff --git a/drivers/power/supply/qcom_bms/qcom_bms.c b/drivers/power/supply/qcom_bms/qcom_bms.c
+index 50284593ddbb..1aef255b90fd 100644
+--- a/drivers/power/supply/qcom_bms/qcom_bms.c
++++ b/drivers/power/supply/qcom_bms/qcom_bms.c
+@@ -12,6 +12,7 @@
+ #include <linux/device.h>
+ #include <linux/err.h>
+ #include <linux/init.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -31,9 +32,58 @@
+  * does not provide the deferred precharge below it on nabu. */
+ #define QCOM_BMS_DC_MIN_VBAT_UV 3000000
+ 
++/* Direct charge's own high current pulls VBUS down, so tcpm briefly reports
++ * offline. Turning direct charge off right then raises VBUS again -> PD
++ * renegotiates -> direct charge comes back, oscillating with a ~3.3 s period
++ * that never lets the battery settle (measured: input_current_limit stays 0
++ * and the current stays negative). So give cc_online a sticky window while
++ * direct charge is still SWITCHING. */
++#define QCOM_BMS_CC_STICKY_MS 5000
++
+ /* Charger FULL/INHIBIT claims are only credible near the float voltage. */
+ #define QCOM_BMS_MIN_FULL_VBAT_UV 4000000
+ 
++/*
++ * And the current has to agree. Under a heavy charge the terminal voltage is
++ * open-circuit voltage + I*R: 4.9 A across ~90 mohm lifts it by 0.44 V, so a
++ * 12% pack whose real open-circuit voltage is 3.6 V reads 4.05 V and sails
++ * past the 4.0 V gate above, getting misreported as "full" (DMS shows full
++ * while the percentage keeps climbing). FULL can only be true at the end of
++ * CV, where the current has already fallen to near the cutoff, so also cap
++ * the current at 0.1C ~= 870 mA.
++ */
++#define QCOM_BMS_FULL_CURRENT_UA 900000
++
++/* Net discharge above this counts as discharging; do not wait for the charger
++ * status, which lags for a long time after unplugging. */
++#define QCOM_BMS_DISCHARGE_CURRENT_UA 100000
++
++/*
++ * Direct charge must actually deliver before the PMIC steps aside. 500 mA is a
++ * loose floor: a working direct charge runs at amp level, an idle one sits at
++ * 0, so the two cannot be confused.
++ */
++#define QCOM_BMS_DC_MIN_DELIVER_UA 500000
++
++/*
++ * Below this VBAT direct charge is not allowed to take part.
++ *
++ * Measured at low battery (~11%, 3.6 V): the LN8000 ADC freezes (IIN reads a
++ * constant 58680 uA), op_mode caches SWITCHING with no output at all, and the
++ * PMIC only offers a hundred-odd mA -- the two paths fight each other and the
++ * battery keeps draining even on a 9 V/3 A charger. Letting the PMIC own VBUS
++ * alone is more reliable there: it has 3 A ICL + 1.95 A FCC.
++ */
++/*
++ * The old 3.7 V cutoff was written on a wrong conclusion ("direct charge idles
++ * at low VBAT"). The real cause was ln8000_has_fault() counting an already
++ * disabled IIN_OC status bit as a fault, which switched direct charge off by
++ * mistake. With that fixed, direct charge should take over fine at low VBAT,
++ * so the threshold drops to 3.2 V -- a backstop for a genuinely dangerous
++ * pack, no longer the normal path.
++ */
++#define QCOM_BMS_DC_DISABLE_BELOW_UV 3200000
++
+ struct qcom_bms_fg {
+ 	struct device *dev;
+ 	struct device_link *link;
+@@ -93,6 +143,12 @@ struct qcom_bms_info {
+ 	struct device_node *tcpm_np;
+ 	bool pmic_usbin_suspended;
+ 
++	/* Jiffies of the last tcpm online=1 report, used for the sticky window during direct charge */
++	unsigned long cc_online_last;
++
++	/* Whether the charger was present on the previous evaluate, to detect the "just plugged" edge */
++	bool cc_was_online;
++
+ 	int status;
+ 	bool charge_done;
+ 	bool input_present;
+@@ -585,19 +641,29 @@ static void qcom_bms_update_status(struct qcom_bms_info *info)
+ 	charge_done = (pmic_status == POWER_SUPPLY_STATUS_FULL ||
+ 		       direct_status == POWER_SUPPLY_STATUS_FULL) &&
+ 		      (!fg_voltage_known ||
+-		       vbat_uv >= QCOM_BMS_MIN_FULL_VBAT_UV);
++		       vbat_uv >= QCOM_BMS_MIN_FULL_VBAT_UV) &&
++		      (!fg_current_valid ||
++		       fg_current < QCOM_BMS_FULL_CURRENT_UA);
+ 
+ 	/* Charger state is authoritative; FG current is only a fallback. */
+-	if (charge_done)
++	if (charge_done) {
+ 		new_status = POWER_SUPPLY_STATUS_FULL;
+-	else if (direct_status == POWER_SUPPLY_STATUS_CHARGING ||
+-		 pmic_status == POWER_SUPPLY_STATUS_CHARGING)
++	} else if (!input_present ||
++		   (fg_current_valid && fg_current < -QCOM_BMS_DISCHARGE_CURRENT_UA)) {
++		/*
++		 * A clearly negative current always means discharging, so check it before
++		 * the charger status. The PMIC status lags a long time after unplugging
++		 * (measured: still reports CHARGING a minute later); with the old order
++		 * the UI would keep showing "charging" after unplug.
++		 */
++		new_status = POWER_SUPPLY_STATUS_DISCHARGING;
++	} else if (direct_status == POWER_SUPPLY_STATUS_CHARGING ||
++		   pmic_status == POWER_SUPPLY_STATUS_CHARGING) {
+ 		new_status = POWER_SUPPLY_STATUS_CHARGING;
+-	else if (!input_present ||
+-		 pmic_status == POWER_SUPPLY_STATUS_DISCHARGING ||
+-		 (fg_current_valid && fg_current < 0))
++	} else if (pmic_status == POWER_SUPPLY_STATUS_DISCHARGING ||
++		   (fg_current_valid && fg_current < 0)) {
+ 		new_status = POWER_SUPPLY_STATUS_DISCHARGING;
+-	else if (fg_current_valid && fg_current > 0)
++	} else if (fg_current_valid && fg_current > 0)
+ 		new_status = POWER_SUPPLY_STATUS_CHARGING;
+ 	else
+ 		new_status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+@@ -705,10 +771,103 @@ static void qcom_bms_evaluate_direct_charge(struct qcom_bms_info *info)
+ 					POWER_SUPPLY_PROP_ONLINE, &val);
+ 	cc_online = !ret && val.intval;
+ 
++	if (cc_online)
++		info->cc_online_last = jiffies;
++
++	/*
++	 * Force one PMIC resume on the insertion edge.
++	 *
++	 * The PMIC input current limit is only written in smb_status_change_work,
++	 * and that work is scheduled by set_usbin_suspend(false). If nothing was
++	 * plugged in at boot, stage C has already flushed pmic_usbin_suspended to
++	 * false, so plugging in later gives no reason to call resume again -- ICL
++	 * stays at 0 (measured: icl=0, battery discharging at -1.8 A).
++	 *
++	 * So only fill it in on the cc_online 0 -> 1 edge. Edge triggering is
++	 * idempotent: a single write, unlike an unconditional call that would
++	 * flood mod_delayed_work and I2C.
++	 */
++	if (cc_online && !info->cc_was_online && have_pmic &&
++	    pmic.ops->set_usbin_suspend) {
++		if (pmic.ops->set_usbin_suspend(pmic.priv, false))
++			dev_warn(info->dev,
++				 "failed to resume PMIC USBIN on plug-in\n");
++		else
++			info->pmic_usbin_suspended = false;
++	}
++	info->cc_was_online = cc_online;
++
++	/*
++	 * Direct charge in SWITCHING means VIN is really there (op_mode requires
++	 * input present); tcpm reporting offline then is most likely its own heavy
++	 * current pulling VBUS down, not an unplug. Tolerate it for a window so
++	 * direct charge can settle; if it is still offline after the timeout,
++	 * treat it as a real disconnect.
++	 */
++	if (!cc_online && direct_online &&
++	    time_before(jiffies,
++			info->cc_online_last + msecs_to_jiffies(QCOM_BMS_CC_STICKY_MS))) {
++		cc_online = true;
++		dev_dbg(info->dev,
++			"tcpm offline while direct charge is switching, holding\n");
++	}
++
+ 	want_on = cc_online && READ_ONCE(info->authenticated) &&
+ 		  health == POWER_SUPPLY_HEALTH_GOOD &&
+ 		  vbat_uv >= QCOM_BMS_DC_MIN_VBAT_UV;
+ 
++	/*
++	 * At low VBAT keep direct charge out of the game: in that range it sits
++	 * half-dead holding SWITCHING while delivering nothing, dragging the whole
++	 * charging path down. Let the PMIC carry it alone and hand back once the
++	 * voltage climbs past the threshold.
++	 */
++	if (vbat_uv < QCOM_BMS_DC_DISABLE_BELOW_UV && want_on) {
++		want_on = false;
++		dev_info_ratelimited(info->dev,
++				     "low VBAT (%d uV): keeping PMIC-only, direct charge withheld\n",
++				     vbat_uv);
++	}
++
++	/*
++	 * Low-voltage window: direct charge (LN8000) is disabled because VBAT is
++	 * below its threshold, which is correct -- it does not support cells under
++	 * 3 V. But the PMIC USBIN path has to take over here and let the PM8150B
++	 * hardware trickle/pre-charge state machine pull the voltage up with a
++	 * small current.
++	 *
++	 * Dedup relies on info->pmic_usbin_suspended, initialised to true at probe,
++	 * so the first pass definitely resumes once and writes ICL; after that the
++	 * field is false and nothing repeats, keeping mod_delayed_work from
++	 * hammering I2C.
++	 */
++	/*
++	 * Keep the PMIC awake at low VBAT (only then can ICL be written).
++	 *
++	 * Dedup is mandatory here: set_usbin_suspend(false) schedules
++	 * mod_delayed_work internally and this function is called at high frequency
++	 * from the psy notifier. It used to be unconditional, the work got
++	 * rescheduled over and over and I2C was flooded (usb_type read back EAGAIN,
++	 * icl oscillating between 0 and 250 mA). So write once, and only when the
++	 * path really is suspended.
++	 *
++	 * The threshold is DC_DISABLE_BELOW_UV (3.2 V, a backstop for a genuinely
++	 * dangerous pack only).
++	 */
++	if (!want_on && cc_online && have_pmic &&
++	    vbat_uv < QCOM_BMS_DC_DISABLE_BELOW_UV &&
++	    info->pmic_usbin_suspended &&
++	    pmic.ops->set_usbin_suspend) {
++		if (pmic.ops->set_usbin_suspend(pmic.priv, false))
++			dev_warn_once(info->dev,
++				      "failed to resume PMIC USBIN at low VBAT\n");
++		else if (info->pmic_usbin_suspended)
++			dev_info(info->dev,
++				 "low VBAT (%d uV): resuming PMIC USBIN for pre-charge\n",
++				 vbat_uv);
++		info->pmic_usbin_suspended = false;
++	}
++
+ 	if (want_on && !direct_online) {
+ 		ret = direct.ops->set_charging_enabled(direct.priv, true);
+ 		if (!ret)
+@@ -740,7 +899,27 @@ static void qcom_bms_evaluate_direct_charge(struct qcom_bms_info *info)
+ 		direct_online = online;
+ 
+ 	if (have_pmic && pmic.ops->set_usbin_suspend) {
+-		bool want_pmic_susp = direct_online;
++		/*
++		 * The test is "direct charge is really delivering", not "direct charge is
++		 * enabled".
++		 *
++		 * direct_online only means chg_en && op_mode == SWITCHING -- the chip
++		 * internal state, which does not guarantee any current is delivered. At
++		 * low battery direct charge has been measured reporting SWITCHING while the
++		 * battery still drained; suspending the PMIC on that basis leaves both
++		 * paths silent and the battery keeps dropping on a 9 V/3 A charger. So read
++		 * the actual output current of direct charge and only let the PMIC step
++		 * aside once it exceeds the threshold; otherwise the PMIC stays on as a
++		 * fallback.
++		 */
++		int direct_i = 0;
++		bool direct_delivering = false;
++
++		if (direct_online && direct.ops->get_current_now &&
++		    !direct.ops->get_current_now(direct.priv, &direct_i))
++			direct_delivering = direct_i > QCOM_BMS_DC_MIN_DELIVER_UA;
++
++		bool want_pmic_susp = direct_delivering;
+ 
+ 		if (want_pmic_susp != info->pmic_usbin_suspended) {
+ 			ret = pmic.ops->set_usbin_suspend(pmic.priv,
+@@ -1134,6 +1313,23 @@ static int qcom_bms_probe(struct platform_device *pdev)
+ 
+ 	info->dev = &pdev->dev;
+ 	info->status = POWER_SUPPLY_STATUS_UNKNOWN;
++	/*
++	 * The USBIN path is suspended by default after PM8150B power-on. Assume
++	 * "already suspended" here, otherwise the dedup logic ("only write on a
++	 * state change") never fires the first resume, the PMIC never gets
++	 * configured and the input current limit stays at 0 -- measured as a
++	 * 9 V/3 A charger plugged in with icl=0 and the battery discharging at
++	 * -1.8 A.
++	 *
++	 * Unconditional writes are not an option either: set_usbin_suspend()
++	 * schedules mod_delayed_work internally and this function is called at high
++	 * frequency from the psy notifier, so writing blindly floods I2C (usb_type
++	 * reads back EAGAIN, icl oscillating between 0 and 250 mA).
++	 *
++	 * Initialising to true plus the existing dedup makes the first pass resume
++	 * and nothing repeat afterwards.
++	 */
++	info->pmic_usbin_suspended = true;
+ 	of_property_read_u32(pdev->dev.of_node, "qcom,required-authenticators",
+ 			     &info->required_auth_mask);
+ 	info->required_auth_mask &= GENMASK(QCOM_BMS_AUTH_MAX - 1, 0);
+diff --git a/drivers/power/supply/qcom_bms/qcom_smb5.c b/drivers/power/supply/qcom_bms/qcom_smb5.c
+index b52770ad3d38..369729b12a37 100644
+--- a/drivers/power/supply/qcom_bms/qcom_smb5.c
++++ b/drivers/power/supply/qcom_bms/qcom_smb5.c
+@@ -64,6 +64,29 @@
+ #define OCP_CHARGER_BIT BIT(1)
+ 
+ #define USBIN_CMD_IL 0x340
++
++/*
++ * USBIN sub-block (USBIN_BASE = 0x1300, chip->base = 0x1000 in this
++ * driver, so every offset below is 0x3xx relative to 0x1000).
++ *
++ * USBIN_ADAPTER_ALLOW_CFG is an always-on OVP comparator window. The
++ * bootloader often leaves it at "5 V only"; once PD raises VBUS to 9 V or
++ * PPS, the comparator latches an overvoltage (bit3 of USBIN_INT_RT_STS)
++ * and charging is gated off permanently. The symptom is exactly a 9 V/3 A
++ * charger with BATTERY_CHARGER_STATUS_1 bouncing between PAUSE and
++ * DISABLE while ICL reads 0.
++ * See step 8 of SW_OVERRIDE_HC_MODE in asidko/pm6150-charger-mainline.
++ */
++#define USBIN_INT_RT_STS        0x310
++#define USBIN_INT_LATCHED_CLR   0x314
++#define USBIN_ADAPTER_ALLOW_OVERRIDE 0x344
++#define USBIN_ADAPTER_ALLOW_CFG 0x360
++
++#define USBIN_ADAPTER_ALLOW_5V_TO_12V        12   /* 0x0C: allow 5-12 V */
++#define USBIN_ADAPTER_ALLOW_OVERRIDE_CONTINUOUS BIT(3) /* accept 4-12 V range */
++#define USBIN_OV_RT_STS_BIT     BIT(3)  /* 0x1310: input overvoltage */
++#define USBIN_UV_RT_STS_BIT     BIT(2)  /* 0x1310: input undervoltage */
++#define USBIN_SUSPEND_ON_COLLAPSE_BIT   BIT(7) /* 0x1380: suspend on collapse */
+ #define USBIN_SUSPEND_BIT BIT(0)
+ 
+ #define CMD_APSD 0x341
+@@ -144,14 +167,32 @@
+  */
+ #define CURRENT_SCALE_FACTOR 50000
+ 
++/*
++ * APSD is the BC1.2 charger-type detection; the hardware needs 1-2 s to
++ * set DONE. The original code re-ran it after 1 s, resetting detection
++ * before it could finish, so DONE never came up and ICL was never
++ * programmed (measured: with a PD 9 V/3 A charger, icl=0 and the battery
++ * kept discharging). Relax it to 3 s and cap the retry count.
++ */
++#define APSD_RETRY_MS 3000
++#define APSD_MAX_RETRIES 5
++
++/*
++ * bit2:0 encoding of BATTERY_CHARGER_STATUS_1, ordered per the PM8150B
++ * hardware manual (matches vendor smb5-reg.h) -- do not guess from the
++ * names: INHIBIT is 0 and PAUSE is 6. The old table put TRICKLE at 0 and
++ * invented a FAST_CHARGE entry, so a reading of 6 (really PAUSE) was taken
++ * as INHIBIT and reported as "Full": a 0% battery shown as fully charged
++ * while a 9 V/3 A charger could not charge it at all.
++ */
+ enum charger_status {
+-	TRICKLE_CHARGE = 0,
++	INHIBIT_CHARGE = 0,
++	TRICKLE_CHARGE,
+ 	PRE_CHARGE,
+-	FAST_CHARGE,
+ 	FULLON_CHARGE,
+ 	TAPER_CHARGE,
+ 	TERMINATE_CHARGE,
+-	INHIBIT_CHARGE,
++	PAUSE_CHARGE,
+ 	DISABLE_CHARGE,
+ };
+ 
+@@ -187,6 +228,7 @@ struct smb_chip {
+ 	u32 constant_charge_current_max_ua;
+ 	bool authenticated;
+ 	u32 voltage_max_design_uv;
++	unsigned int apsd_retries;
+ };
+ 
+ static void smb_get_batt_info(struct smb_chip *chip)
+@@ -324,21 +366,34 @@ static int smb_get_prop_status(void *priv, int *val)
+ 
+ 	stat &= BATTERY_CHARGER_STATUS_MASK;
+ 
++	/*
++	 * Map by what the hardware status actually means, not by copying
++	 * vendor:
++	 *   TRICKLE/PRE/FULLON/TAPER  charging           -> CHARGING
++	 *   TERMINATE                 termination hit    -> FULL
++	 *   INHIBIT                   charging inhibited -> NOT_CHARGING
++	 *   PAUSE                     charging paused    -> NOT_CHARGING
++	 *   DISABLE                   charging disabled  -> NOT_CHARGING
++	 *
++	 * Vendor reports INHIBIT as FULL so the Android status bar does not
++	 * flicker; the cost is "fully charged" while charging is actually
++	 * inhibited at a low battery. Report the real state instead.
++	 */
+ 	switch (stat) {
+ 	case TRICKLE_CHARGE:
+ 	case PRE_CHARGE:
+-	case FAST_CHARGE:
+ 	case FULLON_CHARGE:
+ 	case TAPER_CHARGE:
+ 		*val = POWER_SUPPLY_STATUS_CHARGING;
+ 		break;
+-	case DISABLE_CHARGE:
+-		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+-		break;
+ 	case TERMINATE_CHARGE:
+-	case INHIBIT_CHARGE:
+ 		*val = POWER_SUPPLY_STATUS_FULL;
+ 		break;
++	case INHIBIT_CHARGE:
++	case PAUSE_CHARGE:
++	case DISABLE_CHARGE:
++		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		break;
+ 	default:
+ 		*val = POWER_SUPPLY_STATUS_UNKNOWN;
+ 		break;
+@@ -439,6 +494,17 @@ static void smb_status_change_work(struct work_struct *work)
+ 		return;
+ 	}
+ 
++	/*
++	 * Cable present: clear the latched USBIN interrupt bits (W1C,
++	 * write 1 to clear). Once the OV/UV comparator latches, the internal
++	 * fault gate keeps blocking charging even after VBUS is healthy
++	 * again (most likely when PD steps 5 V -> 9 V). Together with the
++	 * widened OVP window in the init table: if the RT_STS bit is still
++	 * set after clearing, it is a real fault and we clear it again on the
++	 * next pass.
++	 */
++	regmap_write(chip->regmap, chip->base + USBIN_INT_LATCHED_CLR, 0xFF);
++
+ 	for (count = 0; count < 3; count++) {
+ 		dev_dbg(chip->dev, "get charger type retry %d\n", count);
+ 		rc = smb_apsd_get_charger_type(chip, &charger_type);
+@@ -453,18 +519,44 @@ static void smb_status_change_work(struct work_struct *work)
+ 	}
+ 
+ 	if (rc < 0) {
+-		rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+-					APSD_RERUN_BIT, APSD_RERUN_BIT);
+-		if (rc < 0) {
+-			dev_err(chip->dev, "failed to rerun APSD: %d\n", rc);
++		/*
++		 * APSD produced no result. Retry a few times but do not wait
++		 * forever: a PD charger negotiates over CC and never does the
++		 * BC1.2 D+/D- handshake, so DONE may never be set. In that case
++		 * tcpm has already agreed VBUS (9 V/3 A) and falling back to the
++		 * battery DT maximum charge current is safe -- far better than
++		 * icl=0 with a charger plugged in and the battery discharging.
++		 */
++		if (chip->apsd_retries++ < APSD_MAX_RETRIES) {
++			rc = regmap_update_bits(chip->regmap,
++						chip->base + CMD_APSD,
++						APSD_RERUN_BIT, APSD_RERUN_BIT);
++			if (rc < 0) {
++				dev_err(chip->dev,
++					"failed to rerun APSD: %d\n", rc);
++				return;
++			}
++			mod_delayed_work(system_dfl_wq,
++					 &chip->status_change_work,
++					 msecs_to_jiffies(APSD_RETRY_MS));
++			dev_dbg(chip->dev,
++				"get charger type failed, rerun apsd (%u/%u)\n",
++				chip->apsd_retries, APSD_MAX_RETRIES);
+ 			return;
+ 		}
+-		mod_delayed_work(system_dfl_wq, &chip->status_change_work,
+-				 msecs_to_jiffies(1000));
+-		dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
+-		return;
++
++		current_ua = chip->constant_charge_current_max_ua;
++		if (!READ_ONCE(chip->authenticated))
++			current_ua = min(current_ua, UNVERIFIED_CURRENT_UA);
++		dev_info(chip->dev,
++			 "APSD never completed, falling back to %u uA\n",
++			 current_ua);
++		current_ua = max(current_ua, smb_typec_current_ua(chip));
++		goto set_limit;
+ 	}
+ 
++	chip->apsd_retries = 0;
++
+ 	switch (charger_type) {
+ 	case POWER_SUPPLY_USB_TYPE_CDP:
+ 		current_ua = CDP_CURRENT_UA;
+@@ -483,6 +575,7 @@ static void smb_status_change_work(struct work_struct *work)
+ 	/* A Type-C port may offer more than its BC1.2 type implies, e.g. a laptop */
+ 	current_ua = max(current_ua, smb_typec_current_ua(chip));
+ 
++set_limit:
+ 	rc = smb_set_current_limit(chip, current_ua);
+ 	if (rc < 0) {
+ 		dev_err(chip->dev, "failed to set input current limit: %d\n",
+@@ -660,9 +753,31 @@ static const struct smb_init_register smb5_init_seq[] = {
+ 	  .mask = USBIN_MODE_CHG_BIT,
+ 	  .val = USBIN_MODE_CHG_BIT },
+ 	{ .addr = CMD_ICL_OVERRIDE, .mask = ICL_OVERRIDE_BIT, .val = 0 },
++	/*
++	 * ICL_OVERRIDE_AFTER_APSD: keeps the value written to
++	 * USBIN_CURRENT_LIMIT_CFG alive across an APSD re-run. Step 7 of
++	 * SW_OVERRIDE_HC_MODE in asidko/pm6150 does the same.
++	 *
++	 * Note: bit4 of USBIN_LOAD_CFG reads back as 0 on this PM8150B and
++	 * refuses to stick; but with AICL disabled ICL holds steady anyway
++	 * (reads 0x78 = 3 A), so this line is harmless -- it will take
++	 * effect if the PMIC model or firmware ever changes.
++	 */
+ 	{ .addr = USBIN_LOAD_CFG,
+ 	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
+-	  .val = 0 },
++	  .val = ICL_OVERRIDE_AFTER_APSD_BIT },
++	/*
++	 * OVP comparator window: 5-12 V + CONTINUOUS. Without it the
++	 * bootloader default 5 V-only window latches an overvoltage when PD
++	 * raises VBUS to 9 V and charging is gated off permanently (see the
++	 * USBIN_ADAPTER_ALLOW_CFG comment above).
++	 */
++	{ .addr = USBIN_ADAPTER_ALLOW_CFG,
++	  .mask = 0xff,
++	  .val = USBIN_ADAPTER_ALLOW_5V_TO_12V },
++	{ .addr = USBIN_ADAPTER_ALLOW_OVERRIDE,
++	  .mask = 0xff,
++	  .val = USBIN_ADAPTER_ALLOW_OVERRIDE_CONTINUOUS },
+ 	/* Disable watchdog */
+ 	{ .addr = SNARL_BARK_BITE_WD_CFG, .mask = 0xff, .val = 0 },
+ 	{ .addr = WD_CFG,
+@@ -670,15 +785,22 @@ static const struct smb_init_register smb5_init_seq[] = {
+ 		  BARK_WDOG_INT_EN_BIT,
+ 	  .val = 0 },
+ 	/*
+-	 * Enable Automatic Input Current Limit, this will slowly ramp up the current
+-	 * When connected to a wall charger, and automatically stop when it detects
+-	 * the charger current limit (voltage drop?) or it reaches the programmed limit.
++	 * Disable hardware AICL but keep SUSPEND_ON_COLLAPSE.
++	 *
++	 * Current limiting here is static and done in software
++	 * (icr_override + USBIN_CURRENT_LIMIT_CFG); AICL periodically re-runs
++	 * and walks our fixed value back, and together with APSD it makes ICL
++	 * oscillate between 0 and the configured steps. Worse with a PD
++	 * charger: APSD cannot determine a type, AICL keeps probing down and
++	 * ICL ends up at 0. Keep SUSPEND_ON_COLLAPSE: if the input really
++	 * collapses, the hardware should still suspend.
++	 * Matches step 1 of SW_OVERRIDE_HC_MODE in
++	 * asidko/pm6150-charger-mainline.
+ 	 */
+ 	{ .addr = USBIN_AICL_OPTIONS_CFG,
+ 	  .mask = USBIN_AICL_PERIODIC_RERUN_EN_BIT | USBIN_AICL_ADC_EN_BIT |
+ 		  USBIN_AICL_EN_BIT | SUSPEND_ON_COLLAPSE_USBIN_BIT,
+-	  .val = USBIN_AICL_PERIODIC_RERUN_EN_BIT | USBIN_AICL_ADC_EN_BIT |
+-		 USBIN_AICL_EN_BIT },
++	  .val = SUSPEND_ON_COLLAPSE_USBIN_BIT },
+ 	/*
+ 	 * This overrides all of the other current limit configs and is
+ 	 * expected to be used for setting limits based on temperature.

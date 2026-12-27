@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:53:23 +0530
+Subject: [PATCH] media: iris: fix use-after-free of the m2m context during
+ close
+
+iris_close() releases inst->m2m_ctx and only afterwards removes the
+instance from core->instances, under inst->lock. In between, the IRQ
+thread can still look the instance up by session id: a late firmware
+response, a session error in particular, then runs with inst->lock held
+and dereferences inst->m2m_ctx, which is already freed along with both
+vb2 queues. Checking the pointer for NULL does not help, it is left
+dangling rather than cleared.
+
+The same window exposes inst->ctrl_handler. The gen1 sequence-changed
+handler and the gen2 subscription-parameter handler call
+v4l2_ctrl_find() and v4l2_ctrl_s_ctrl() under inst->lock, but
+iris_close() frees the handler before taking that lock.
+
+The m2m pointer cannot simply be cleared before the release either,
+because v4l2_m2m_ctx_release() ends in vb2_queue_release() ->
+stop_streaming(), which drains the m2m queue lists through
+inst->m2m_ctx.
+
+Flag the teardown instead. Set inst->m2m_ctx_released under inst->lock
+before freeing the controls and releasing the context, and make every
+response handler that runs under that lock bail out once it is set: the
+gen1 sequence-changed, ETB and FTB handlers, the gen2 buffer and
+subscription-parameter handlers, and the shared queue_error() and
+src_change() helpers. The handlers are serialised with the flag by
+inst->lock, while the queue release path runs before the context is
+actually freed and keeps using the valid pointer.
+
+The release-order race is present upstream as well; this keeps the fix
+local to the downstream tree for now.
+
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ drivers/media/platform/qcom/iris/iris_buffer.c       |  4 ++--
+ .../platform/qcom/iris/iris_hfi_gen1_response.c      |  9 +++++++++
+ .../platform/qcom/iris/iris_hfi_gen2_response.c      | 12 ++++++++++++
+ drivers/media/platform/qcom/iris/iris_instance.h     |  9 +++++++++
+ drivers/media/platform/qcom/iris/iris_vdec.c         |  3 +++
+ drivers/media/platform/qcom/iris/iris_vidc.c         | 12 ++++++++++++
+ 6 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.c b/drivers/media/platform/qcom/iris/iris_buffer.c
+index 52e5047c20f6..0da846ec6fe7 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -848,8 +848,8 @@ void iris_vb2_queue_error(struct iris_inst *inst)
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+ 	struct vb2_queue *q;
+ 
+-	/* Late firmware errors can arrive after userspace closed the instance. */
+-	if (!m2m_ctx)
++	/* Late firmware errors can arrive while iris_close() frees the context. */
++	if (!m2m_ctx || inst->m2m_ctx_released)
+ 		return;
+ 
+ 	q = v4l2_m2m_get_src_vq(m2m_ctx);
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
+index e20f9f8f6557..8badc3789114 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
+@@ -36,6 +36,9 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
+ 	struct v4l2_ctrl *ctrl;
+ 	u32 full_range, ptype;
+ 
++	if (inst->m2m_ctx_released)
++		return;
++
+ 	do {
+ 		ptype = *((u32 *)data_ptr);
+ 		switch (ptype) {
+@@ -380,6 +383,9 @@ static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
+ 	struct iris_buffer *buf = NULL;
+ 	bool found = false;
+ 
++	if (inst->m2m_ctx_released)
++		return;
++
+ 	/* EOS buffer sent via drain won't be in v4l2 buffer list */
+ 	if (pkt->packet_buffer == 0xdeadb000)
+ 		return;
+@@ -438,6 +444,9 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
+ 	bool found = false;
+ 	u32 flags = 0;
+ 
++	if (inst->m2m_ctx_released)
++		return;
++
+ 	if (inst->domain == DECODER) {
+ 		timestamp_hi = uncom_pkt->time_stamp_hi;
+ 		timestamp_lo = uncom_pkt->time_stamp_lo;
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index f0782c4b1e6e..ecc3e7abf571 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -324,6 +324,9 @@ static int iris_hfi_gen2_handle_input_buffer(struct iris_inst *inst,
+ 	struct iris_buffer *buf;
+ 	bool found = false;
+ 
++	if (inst->m2m_ctx_released)
++		return 0;
++
+ 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, m2m_buffer, n) {
+ 		buf = to_iris_buffer(&m2m_buffer->vb);
+ 		if (buf->index == buffer->index) {
+@@ -354,6 +357,9 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 	bool found = false;
+ 	int ret;
+ 
++	if (inst->m2m_ctx_released)
++		return 0;
++
+ 	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) {
+ 		ret = iris_inst_sub_state_change_drain_last(inst);
+ 		if (ret)
+@@ -404,6 +410,9 @@ static void iris_hfi_gen2_handle_dequeue_buffers(struct iris_inst *inst)
+ 	struct v4l2_m2m_buffer *buffer, *n;
+ 	struct iris_buffer *buf = NULL;
+ 
++	if (inst->m2m_ctx_released)
++		return;
++
+ 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, buffer, n) {
+ 		buf = to_iris_buffer(&buffer->vb);
+ 		if (buf->attr & BUF_ATTR_DEQUEUED) {
+@@ -535,6 +544,9 @@ static void iris_hfi_gen2_read_input_subcr_params(struct iris_inst *inst)
+ 	struct vb2_queue *dst_q;
+ 	struct v4l2_ctrl *ctrl;
+ 
++	if (inst->m2m_ctx_released)
++		return;
++
+ 	subsc_params = inst_hfi_gen2->src_subcr_params;
+ 	width = (subsc_params.bitstream_resolution &
+ 		HFI_BITMASK_BITSTREAM_WIDTH) >> 16;
+diff --git a/drivers/media/platform/qcom/iris/iris_instance.h b/drivers/media/platform/qcom/iris/iris_instance.h
+index dc61eca90a6f..8210b0824c3b 100644
+--- a/drivers/media/platform/qcom/iris/iris_instance.h
++++ b/drivers/media/platform/qcom/iris/iris_instance.h
+@@ -65,6 +65,8 @@ enum iris_fmt_type_cap {
+  * @icc_data: structure of interconnect data
+  * @m2m_dev:	a reference to m2m device structure
+  * @m2m_ctx:	a reference to m2m context structure
++ * @m2m_ctx_released: @m2m_ctx is being released by iris_close(), response
++ *	handlers must not use it anymore
+  * @sequence_cap: a sequence counter for capture queue
+  * @sequence_out: a sequence counter for output queue
+  * @tss: timestamp metadata
+@@ -115,6 +117,13 @@ struct iris_inst {
+ 	struct icc_vote_data		icc_data;
+ 	struct v4l2_m2m_dev		*m2m_dev;
+ 	struct v4l2_m2m_ctx		*m2m_ctx;
++	/*
++	 * Set under @lock before iris_close() releases @m2m_ctx. The IRQ
++	 * thread can still look the instance up on core->instances until the
++	 * session is removed, so a response handler that takes @lock after
++	 * this is set must leave @m2m_ctx alone.
++	 */
++	bool				m2m_ctx_released;
+ 	u32				sequence_cap;
+ 	u32				sequence_out;
+ 	struct iris_ts_metadata		tss[VIDEO_MAX_FRAME];
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.c b/drivers/media/platform/qcom/iris/iris_vdec.c
+index fd26f43f8dad..3489f86a8516 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -366,6 +366,9 @@ void iris_vdec_src_change(struct iris_inst *inst)
+ 	struct v4l2_event event = {0};
+ 	struct vb2_queue *src_q;
+ 
++	if (inst->m2m_ctx_released)
++		return;
++
+ 	src_q = v4l2_m2m_get_src_vq(m2m_ctx);
+ 	if (!vb2_is_streaming(src_q))
+ 		return;
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index 2ece87cf1954..d8e3433dbf9a 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -338,10 +338,22 @@ int iris_close(struct file *filp)
+ {
+ 	struct iris_inst *inst = iris_get_inst(filp);
+ 
++	/*
++	 * The instance stays on core->instances until iris_remove_session()
++	 * below, so the IRQ thread can still find it and run a response
++	 * handler. Those handlers take inst->lock, hence set the flag under
++	 * the same lock before releasing the controls and context: from then
++	 * on they know teardown has started and leave them alone.
++	 */
++	mutex_lock(&inst->lock);
++	inst->m2m_ctx_released = true;
++	mutex_unlock(&inst->lock);
++
+ 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
+ 	v4l2_m2m_ctx_release(inst->m2m_ctx);
+ 	v4l2_m2m_release(inst->m2m_dev);
+ 	mutex_lock(&inst->lock);
++	inst->m2m_ctx = NULL;
+ 	iris_session_close(inst);
+ 	iris_inst_change_state(inst, IRIS_INST_DEINIT);
+ 	iris_v4l2_fh_deinit(inst, filp);

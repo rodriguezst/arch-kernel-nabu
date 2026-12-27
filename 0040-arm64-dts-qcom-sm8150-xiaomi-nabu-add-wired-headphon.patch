@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LilFishyChan <xiaomeng200404@gmail.com>
+Date: Wed, 4 Nov 2026 13:51:38 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-nabu: add wired headphone
+ playback
+
+The 3.5mm jack is wired to the WCD9340 HPHL/HPHR path, but the sound
+card has no playback link to it, so the headphone port never appears.
+
+Add a SLIMBUS_0_RX <-> AIF1_PB dai-link, plus a third frontend
+(MultiMedia3) so the speaker and the headphones each own a separate PCM
+and can be selected independently instead of fighting over hw:CARD,0.
+---
+ .../boot/dts/qcom/sm8150-xiaomi-nabu.dts      | 35 +++++++++++++++++--
+ 1 file changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+index 0186fd969035..bc853741cbdf 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+@@ -295,6 +295,17 @@ cpu {
+ 			};
+ 		};
+ 
++		/* Dedicated frontend for the wired headphone path, so the
++		 * speaker (MultiMedia1) and the headphones can be open at the
++		 * same time instead of fighting over one PCM.
++		 */
++		mm3-dai-link {
++			link-name = "MultiMedia3";
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
++			};
++		};
++
+ 		speaker-dai-link {
+ 			link-name = "Speaker Playback";
+ 			cpu {
+@@ -326,6 +337,22 @@ codec {
+ 				sound-dai = <&wcd9340 1>; /* AIF1_CAP */
+ 			};
+ 		};
++
++		//Wired headphone / headset playback (WCD934x HP path)
++		headphone-dai-link {
++			link-name = "Headphone Playback";
++			cpu {
++				sound-dai = <&q6afedai SLIMBUS_0_RX>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&wcd9340 0>; /* AIF1_PB */
++			};
++		};
+ 	};
+ };
+ 
+@@ -1047,11 +1074,15 @@ dai@72 {
+ 
+ &q6asmdai {
+ 	dai@0 {
+-		reg = <0>;
++		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+ 	};
+ 
+ 	dai@1 {
+-		reg = <1>;
++		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
++	};
++
++	dai@2 {
++		reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
+ 	};
+ };
+ 

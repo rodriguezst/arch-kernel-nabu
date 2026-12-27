@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 21:54:07 +0530
+Subject: [PATCH] nabu: fix 60Hz VFP porch timing and charger status logic
+
+---
+ drivers/gpu/drm/panel/panel-novatek-nt36523.c |  4 ++--
+ drivers/power/supply/qcom_bms/qcom_bms.c      | 11 ++---------
+ 2 files changed, 4 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36523.c b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+index 2714137d4d94..3c7b9a310a37 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+@@ -1302,8 +1302,8 @@ static const struct drm_display_mode nabu_csot_modes[] = {
+ 		.hsync_end = 1600 + 88 + 40,
+ 		.htotal = 1600 + 88 + 40 + 40,
+ 		.vdisplay = 2560,
+-		.vsync_start = 2560 + 26,
+-		.vsync_end = 2560 + 26 + 4,
++		.vsync_start = 2560 + 26 + 2758,
++		.vsync_end = 2560 + 26 + 4 + 2758,
+ 		.vtotal = (2560 + 26 + 4 + 168) * 2,
+ 	},
+ };
+diff --git a/drivers/power/supply/qcom_bms/qcom_bms.c b/drivers/power/supply/qcom_bms/qcom_bms.c
+index 1aef255b90fd..fdeeb75bcb6c 100644
+--- a/drivers/power/supply/qcom_bms/qcom_bms.c
++++ b/drivers/power/supply/qcom_bms/qcom_bms.c
+@@ -648,20 +648,13 @@ static void qcom_bms_update_status(struct qcom_bms_info *info)
+ 	/* Charger state is authoritative; FG current is only a fallback. */
+ 	if (charge_done) {
+ 		new_status = POWER_SUPPLY_STATUS_FULL;
+-	} else if (!input_present ||
+-		   (fg_current_valid && fg_current < -QCOM_BMS_DISCHARGE_CURRENT_UA)) {
+-		/*
+-		 * A clearly negative current always means discharging, so check it before
+-		 * the charger status. The PMIC status lags a long time after unplugging
+-		 * (measured: still reports CHARGING a minute later); with the old order
+-		 * the UI would keep showing "charging" after unplug.
+-		 */
++	} else if (!input_present) {
+ 		new_status = POWER_SUPPLY_STATUS_DISCHARGING;
+ 	} else if (direct_status == POWER_SUPPLY_STATUS_CHARGING ||
+ 		   pmic_status == POWER_SUPPLY_STATUS_CHARGING) {
+ 		new_status = POWER_SUPPLY_STATUS_CHARGING;
+ 	} else if (pmic_status == POWER_SUPPLY_STATUS_DISCHARGING ||
+-		   (fg_current_valid && fg_current < 0)) {
++		   (fg_current_valid && fg_current < -QCOM_BMS_DISCHARGE_CURRENT_UA)) {
+ 		new_status = POWER_SUPPLY_STATUS_DISCHARGING;
+ 	} else if (fg_current_valid && fg_current > 0)
+ 		new_status = POWER_SUPPLY_STATUS_CHARGING;

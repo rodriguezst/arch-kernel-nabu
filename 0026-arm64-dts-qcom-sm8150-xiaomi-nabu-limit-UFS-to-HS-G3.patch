@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 10:08:17 +0530
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-nabu: limit UFS to HS-G3
+
+Some Xiaomi Pad 5 units ship Samsung UFS parts that cannot hold the
+link at HS-G4 on this board. After the PHY is reset the host advertises
+HS-G4, the link is switched to it, and then drops with continuous PA/DL
+errors (saved_uic_err 0x46): only the well-known LUNs appear and the
+root device never shows up.
+
+This unit (KLUEG8UHDC-B0E1 rev 0200) currently only links at HS-G1
+because the bootloader leaves the PHY at a low gear and resets are
+stripped from DT. Cap the gear so the link comes up at HS-G3 regardless
+of what ran before.
+
+The driver and binding support for limit-hs-gear is already present
+(scsi: ufs: pltfrm: Add DT support to limit HS gear and gear rate).
+---
+ arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+index 7d29de08f68f..05396873fcbe 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+@@ -1417,6 +1417,9 @@ bluetooth: bluetooth {
+ &ufs_mem_hc {
+ 	status = "okay";
+ 
++	/* Some Samsung UFS parts cannot hold the link at HS-G4 on this board */
++	limit-hs-gear = <3>;
++
+ 	vcc-supply = <&vreg_l10a_2p5>;
+ 	vcc-max-microamp = <750000>;
+ 	vccq-supply = <&vreg_l9a_1p2>;

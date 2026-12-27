@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:43:44 +0530
+Subject: [PATCH] media: qcom: iris: tear down legacy VPU5 core on system
+ suspend
+
+On SM8150 (legacy_vpu5), runtime autosuspend is disabled via
+pm_runtime_forbid(), so iris_hfi_pm_suspend() is only reached during
+system sleep through pm_runtime_force_suspend(). Returning 0 without
+tearing down the core leaves core->state set to IRIS_CORE_INIT while
+genpd collapses the VENUS and VCODEC power domains across s2idle.
+On resume, subsequent iris_open() calls skip iris_core_init() and
+session_open() fails with -ETIMEDOUT (-110).
+
+Extract iris_core_deinit_locked() without runtime PM calls and invoke
+it from iris_hfi_pm_suspend() for legacy_vpu5 when no decode instances
+are active, resetting core->state to IRIS_CORE_DEINIT so the next
+iris_open() cleanly re-initializes the VPU5 core.
+
+Fixes: 865ed7fc51ee ("media: iris: fix SM8150 dual VCODEC power sequence and HFI queue init")
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ drivers/media/platform/qcom/iris/iris_core.c  | 28 +++++++++++--------
+ drivers/media/platform/qcom/iris/iris_core.h  |  1 +
+ .../platform/qcom/iris/iris_hfi_common.c      |  7 ++++-
+ 3 files changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_core.c b/drivers/media/platform/qcom/iris/iris_core.c
+index e6010163b42e..998a5a01bc63 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.c
++++ b/drivers/media/platform/qcom/iris/iris_core.c
+@@ -10,6 +10,22 @@
+ #include "iris_state.h"
+ #include "iris_vpu_common.h"
+ 
++void iris_core_deinit_locked(struct iris_core *core, bool power_off)
++{
++	if (core->state == IRIS_CORE_DEINIT)
++		return;
++
++	if (core->iris_platform_data->legacy_vpu5)
++		iris_set_hw_state(core, false);
++	iris_fw_unload(core);
++
++	if (power_off)
++		iris_vpu_power_off(core);
++
++	iris_hfi_queues_deinit(core);
++	core->state = IRIS_CORE_DEINIT;
++}
++
+ void iris_core_deinit(struct iris_core *core)
+ {
+ 	int ret;
+@@ -17,17 +33,7 @@ void iris_core_deinit(struct iris_core *core)
+ 	ret = pm_runtime_resume_and_get(core->dev);
+ 
+ 	mutex_lock(&core->lock);
+-	if (core->state != IRIS_CORE_DEINIT) {
+-		if (core->iris_platform_data->legacy_vpu5)
+-			iris_set_hw_state(core, false);
+-		iris_fw_unload(core);
+-
+-		if (!ret)
+-			iris_vpu_power_off(core);
+-
+-		iris_hfi_queues_deinit(core);
+-		core->state = IRIS_CORE_DEINIT;
+-	}
++	iris_core_deinit_locked(core, !ret);
+ 	mutex_unlock(&core->lock);
+ 
+ 	if (!ret)
+diff --git a/drivers/media/platform/qcom/iris/iris_core.h b/drivers/media/platform/qcom/iris/iris_core.h
+index 2ef2cb80cf4c..6acea4656721 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.h
++++ b/drivers/media/platform/qcom/iris/iris_core.h
+@@ -137,6 +137,7 @@ struct iris_core {
+ };
+ 
+ int iris_core_init(struct iris_core *core);
++void iris_core_deinit_locked(struct iris_core *core, bool power_off);
+ void iris_core_deinit(struct iris_core *core);
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_common.c b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+index 13f9aaad91f4..8439411c6a1f 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_common.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+@@ -139,8 +139,13 @@ int iris_hfi_pm_suspend(struct iris_core *core)
+ {
+ 	int ret;
+ 
+-	if (core->iris_platform_data->legacy_vpu5)
++	if (core->iris_platform_data->legacy_vpu5) {
++		if (!list_empty(&core->instances))
++			return 0;
++
++		iris_core_deinit_locked(core, true);
+ 		return 0;
++	}
+ 
+ 	ret = iris_vpu_prepare_pc(core);
+ 	if (ret) {

@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 08:07:12 +0530
+Subject: [PATCH] media: iris: gen1: allocate VP9 extradata DMA buffer
+
+Gen1 firmware rejects VP9 FILL_BUFFER packets without a valid extradata address. Allocate one 16 KB coherent buffer per session and free it after teardown.
+
+Tested on nabu: VP9 1080p 316fps, 2K 264fps, 4K 135fps; H.264 595fps.
+
+Signed-off-by: Kumar-Jy <20044626+Kumar-Jy@users.noreply.github.com>
+---
+ .../qcom/iris/iris_hfi_gen1_command.c         | 44 ++++++++++++++++---
+ .../media/platform/qcom/iris/iris_instance.h  |  8 ++++
+ drivers/media/platform/qcom/iris/iris_vidc.c  | 21 +++++++++
+ 3 files changed, 68 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+index 8dfff2c8bb19..c32ef77918e5 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+@@ -8,6 +8,7 @@
+ #include "iris_instance.h"
+ #include "iris_vpu_buffer.h"
+ 
++#include <linux/dma-mapping.h>
+ #include <linux/soc/qcom/llcc-qcom.h>
+ #include <media/v4l2-mem2mem.h>
+ 
+@@ -287,7 +288,39 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
+ 	if (ret)
+ 		return ret;
+ 
+-	return iris_wait_for_session_response(inst, false);
++	ret = iris_wait_for_session_response(inst, false);
++	if (ret)
++		return ret;
++
++	/*
++	 * Venus Gen1 firmware (SM8150/SM8250) sets bRequiresExtradata=1 for VP9
++	 * in vpxDec_Initialize().  vDec_FillThisBuffer() checks:
++	 *   cmp extradata_buffer, bRequiresExtradata  (1)
++	 *   bcc -> "Buffer validation failed"
++	 * so every HFI_CMD_SESSION_FILL_BUFFER for VP9 must carry a valid,
++	 * 4096-aligned DMA address.  Allocate a 16 KB coherent buffer now and
++	 * keep it alive for the entire session.
++	 */
++	if (inst->codec == V4L2_PIX_FMT_VP9 && inst->domain == DECODER) {
++		if (!inst->extradata_kvaddr) {
++			inst->extradata_size = SZ_16K;
++			inst->extradata_kvaddr =
++				dma_alloc_coherent(inst->core->dev, inst->extradata_size,
++						   &inst->extradata_da, GFP_KERNEL);
++			if (!inst->extradata_kvaddr) {
++				dev_err(inst->core->dev,
++					"Iris1: failed to alloc VP9 extradata buffer\n");
++				inst->extradata_da   = 0;
++				inst->extradata_size = 0;
++				return -ENOMEM;
++			}
++			dev_dbg(inst->core->dev,
++				"Iris1: VP9 extradata buf da=%pad size=%zu\n",
++				&inst->extradata_da, inst->extradata_size);
++		}
++	}
++
++	return 0;
+ }
+ 
+ static void iris_hfi_gen1_packet_session_cmd(struct iris_inst *inst,
+@@ -433,8 +466,8 @@ static int iris_hfi_gen1_session_continue(struct iris_inst *inst, u32 plane)
+ 
+ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_buffer *buf)
+ {
+-	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt;
+-	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt;
++	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt = {0};
++	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt = {0};
+ 
+ 	if (inst->domain == DECODER) {
+ 		com_ip_pkt.shdr.hdr.size = sizeof(struct hfi_session_empty_buffer_compressed_pkt);
+@@ -475,14 +508,15 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
+ 
+ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris_buffer *buf)
+ {
+-	struct hfi_session_fill_buffer_pkt op_pkt;
++	struct hfi_session_fill_buffer_pkt op_pkt = {0};
+ 
+ 	op_pkt.shdr.hdr.size = sizeof(struct hfi_session_fill_buffer_pkt);
+ 	op_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FILL_BUFFER;
+ 	op_pkt.shdr.session_id = inst->session_id;
+ 	op_pkt.output_tag = buf->index;
+ 	op_pkt.packet_buffer = buf->device_addr;
+-	op_pkt.extradata_buffer = 0;
++	/* Gen1 HFI uses 32-bit addresses and the platform DMA mask is 32-bit. */
++	op_pkt.extradata_buffer = (u32)inst->extradata_da;
+ 	op_pkt.alloc_len = buf->buffer_size;
+ 	op_pkt.filled_len = buf->data_size;
+ 	op_pkt.offset = buf->data_offset;
+diff --git a/drivers/media/platform/qcom/iris/iris_instance.h b/drivers/media/platform/qcom/iris/iris_instance.h
+index 666b7f798c39..dc61eca90a6f 100644
+--- a/drivers/media/platform/qcom/iris/iris_instance.h
++++ b/drivers/media/platform/qcom/iris/iris_instance.h
+@@ -9,6 +9,7 @@
+ #include <linux/kref.h>
+ 
+ #include <media/v4l2-ctrls.h>
++#include <linux/dma-mapping.h>
+ 
+ #include "iris_buffer.h"
+ #include "iris_core.h"
+@@ -133,6 +134,13 @@ struct iris_inst {
+ 	u32				hfi_layer_count;
+ 	u32				display_delay;
+ 	bool				display_delay_enable;
++	/*
++	 * VP9 extradata: firmware requires a valid extradata_buffer address
++	 * on every HFI_CMD_SESSION_FILL_BUFFER for VP9 sessions.
++	 */
++	dma_addr_t			extradata_da;
++	void				*extradata_kvaddr;
++	size_t				extradata_size;
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index a59cebb58f4a..2ece87cf1954 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -44,12 +44,15 @@ static void iris_v4l2_fh_deinit(struct iris_inst *inst, struct file *filp)
+ 	v4l2_fh_exit(&inst->fh);
+ }
+ 
++static void iris_free_extradata(struct iris_inst *inst);
++
+ static void iris_inst_release(struct kref *kref)
+ {
+ 	struct iris_inst *inst = container_of(kref, struct iris_inst, kref);
+ 
+ 	mutex_destroy(&inst->ctx_q_lock);
+ 	mutex_destroy(&inst->lock);
++	iris_free_extradata(inst);
+ 	kfree(inst->fmt_src);
+ 	kfree(inst->fmt_dst);
+ 	kfree(inst);
+@@ -254,6 +257,18 @@ int iris_open(struct file *filp)
+ 	return ret;
+ }
+ 
++static void iris_free_extradata(struct iris_inst *inst)
++{
++	if (!inst->extradata_kvaddr)
++		return;
++
++	dma_free_coherent(inst->core->dev, inst->extradata_size,
++			  inst->extradata_kvaddr, inst->extradata_da);
++	inst->extradata_kvaddr = NULL;
++	inst->extradata_da     = 0;
++	inst->extradata_size   = 0;
++}
++
+ static void iris_session_close(struct iris_inst *inst)
+ {
+ 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+@@ -271,6 +286,12 @@ static void iris_session_close(struct iris_inst *inst)
+ 
+ 	if (wait_for_response)
+ 		iris_wait_for_session_response(inst, false);
++
++	/*
++	 * SESSION_END has been queued and, if queued successfully, acknowledged
++	 * by the wait above. A queue failure leaves no live firmware session.
++	 */
++	iris_free_extradata(inst);
+ }
+ 
+ static void iris_check_num_queued_internal_buffers(struct iris_inst *inst, u32 plane)
